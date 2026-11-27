@@ -1,14 +1,23 @@
+#define _POSIX_C_SOURCE 200809L
 #include <capi.h>
 #include <capi_sqlite.h>
 #include "resources.h"
 #include "web.h"
 #include <errno.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 
-static capi_server *server;
-static void stop(int n) { (void)n; capi_server_stop(server); }
+static _Atomic(capi_server *) active_server;
+static void stop(int n) { (void)n; capi_server_stop(atomic_load_explicit(&active_server, memory_order_acquire)); }
+static void install_signals(void (*handler)(int)) {
+    struct sigaction action = {0};
+    action.sa_handler = handler;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGINT, &action, NULL);
+    sigaction(SIGTERM, &action, NULL);
+}
 #ifndef TODO_VIEW_DIR
 #define TODO_VIEW_DIR "views"
 #endif
@@ -31,15 +40,17 @@ int main(int argc, char **argv) {
     if (!app) goto fail;
     web = todo_web_new(db, TODO_VIEW_DIR, error, sizeof(error));
     if (!web || todo_web_register(app, web) || app_resources_register(app, db)) goto fail;
-    server = capi_server_listen(app, (capi_server_options){.port = (uint16_t)port});
+    capi_server *server = capi_server_listen(app, (capi_server_options){.port = (uint16_t)port});
     if (!server) goto fail;
     char origin[128];
     snprintf(origin, sizeof(origin), "http://127.0.0.1:%u", (unsigned)capi_server_port(server));
     if (todo_web_origin(web, origin)) { capi_server_free(server); goto fail; }
-    signal(SIGINT, stop); signal(SIGTERM, stop);
+    atomic_store_explicit(&active_server, server, memory_order_release);
+    install_signals(stop);
     printf("Listening on %s\n", origin); fflush(stdout);
     int result = capi_server_run(server);
-    signal(SIGINT, SIG_DFL); signal(SIGTERM, SIG_DFL);
+    install_signals(SIG_DFL);
+    atomic_store_explicit(&active_server, NULL, memory_order_release);
     capi_server_free(server); capi_app_free(app); todo_web_free(web); sqlite3_close(db);
     return result ? 1 : 0;
 fail:

@@ -6,7 +6,7 @@ extern "C" {
 #endif
 
 typedef struct capi_template capi_template;
-typedef struct { size_t offset; char message[160]; } capi_template_error;
+typedef struct { size_t offset, line, column; char message[160]; } capi_template_error;
 /* Copies source; compiled templates are immutable and may be shared.
  * Limits: 1 MiB source, 65536 operations, 64 nested sections. */
 CAPI_NODISCARD capi_template *capi_template_compile(const char *source, size_t len, capi_template_error *error);
@@ -38,6 +38,8 @@ capi_value capi_value_bool(bool boolean);
 capi_value capi_value_int(int64_t integer);
 capi_value capi_value_object(const capi_field *fields, size_t len);
 capi_value capi_value_list(const capi_value *items, size_t len);
+#define CAPI_OBJECT_FROM(fields) capi_value_object((fields), sizeof(fields) / sizeof((fields)[0]))
+#define CAPI_LIST_FROM(items) capi_value_list((items), sizeof(items) / sizeof((items)[0]))
 
 typedef struct { const char *name; const capi_template *view; } capi_partial;
 /* Replace body, set status and text/html, render without filesystem access.

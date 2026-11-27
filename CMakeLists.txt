@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(capi VERSION 0.4.0 LANGUAGES C)
+project(capi VERSION 0.5.0 LANGUAGES C)
 # Pre-1.0 minor releases can change C struct layouts; keep their shared ABIs distinct.
 set(CAPI_ABI_VERSION "${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}")
 
@@ -36,7 +36,7 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
   add_compile_options(-Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes)
 endif()
 
-set(CAPI_CORE_SOURCES src/capi.c src/http.c src/input.c src/json.c src/observe.c src/router.c src/server.c)
+set(CAPI_CORE_SOURCES src/buffer.c src/capi.c src/http.c src/input.c src/json.c src/observe.c src/reactor.c src/response.c src/router.c src/server.c src/trie.c)
 add_library(capi ${CAPI_CORE_SOURCES})
 add_library(capi::capi ALIAS capi)
 target_compile_features(capi PUBLIC c_std_11)

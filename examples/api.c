@@ -1,11 +1,20 @@
+#define _POSIX_C_SOURCE 200809L
 #include "capi.h"
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <inttypes.h>
 
-static capi_server *server;
-static void stop(int n) { (void)n; capi_server_stop(server); }
+static _Atomic(capi_server *) active_server;
+static void stop(int n) { (void)n; capi_server_stop(atomic_load_explicit(&active_server, memory_order_acquire)); }
+static void install_signals(void (*handler)(int)) {
+    struct sigaction action = {0};
+    action.sa_handler = handler;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGINT, &action, NULL);
+    sigaction(SIGTERM, &action, NULL);
+}
 
 static void request_context(capi_ctx *ctx) {
     uint64_t *id = capi_alloc(ctx, sizeof(*id));
@@ -83,13 +92,15 @@ int main(void) {
         capi_route(app, CAPI_POST, "/echo", echo, NULL) ||
         capi_route(app, CAPI_GET, "/private/status", status, NULL)) goto fail;
     capi_not_found(app, missing, NULL);
-    server = capi_server_listen(app, (capi_server_options){.port = 8080});
+    capi_server *server = capi_server_listen(app, (capi_server_options){.port = 8080});
     if (!server) goto fail;
-    signal(SIGINT, stop); signal(SIGTERM, stop);
+    atomic_store_explicit(&active_server, server, memory_order_release);
+    install_signals(stop);
     printf("capi API · http://127.0.0.1:%u · %s\n", (unsigned)capi_server_port(server), capi_server_backend());
     fflush(stdout);
     int result = capi_server_run(server);
-    signal(SIGINT, SIG_DFL); signal(SIGTERM, SIG_DFL);
+    install_signals(SIG_DFL);
+    atomic_store_explicit(&active_server, NULL, memory_order_release);
     capi_server_free(server); capi_app_free(app);
     return result ? 1 : 0;
 fail:

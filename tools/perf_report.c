@@ -1,11 +1,12 @@
 /* Static, self-contained HTML from the raw CSV. No browser dependencies. */
+#include "../include/capi.h"
 #include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-enum { BACKENDS = 2, WORKLOADS = 6, LEVELS = 5, REPEATS = 3 };
+enum { BACKENDS = 2, WORKLOADS = 6, LEVELS = 5, REPEATS = 3, TOTAL_RUNS = BACKENDS * WORKLOADS * LEVELS * REPEATS };
 static const unsigned connections[] = {1, 8, 32, 64, 256};
 static const char *keys[] = {"text", "json", "route", "bulk", "template", "sqlite"};
 static const char *names[] = {"Plain text", "JSON response", "Route + query", "16 KiB body", "HTML template", "SQLite read"};
@@ -72,7 +73,7 @@ static void chart(int w) {
     double max = 0;
     for (int b = 0; b < BACKENDS; ++b) for (int l = 0; l < LEVELS; ++l)
         if (rate(b, w, l) > max) max = rate(b, w, l);
-    max = (double)((unsigned)(max / 10000) + 1) * 10000;
+    max = (double)((unsigned long long)(max / 10000.0) + 1ULL) * 10000.0;
     fprintf(out, "<article class=chart><div class=eyebrow>0%d / WORKLOAD</div><h3>%s</h3><p>%s</p>", w + 1, names[w], descriptions[w]);
     fprintf(out, "<svg viewBox='0 0 390 205' role=img aria-labelledby='chart%d'><title id='chart%d'>%s: median requests per second at 1, 8, 32, 64, and 256 connections. Full values in the table below.</title>", w, w, names[w]);
     for (int i = 0; i < 3; ++i) {
@@ -138,14 +139,14 @@ int main(int argc, char **argv) {
         "@media(max-width:650px){main{padding:22px 16px 45px}.stats,.charts,.method{grid-template-columns:1fr}.stat{border-right:0;border-bottom:1px solid var(--line)}"
         ".chart p{min-height:0}header{padding-top:36px}h1{letter-spacing:-1.8px}.number{font-size:34px}}"
         "@media print{details .table-scroll{max-height:none}body{background:white;color:black}main{max-width:none}svg text{fill:#333}.chart,.stat{break-inside:avoid}}"
-        "</style><main><nav><div class=brand>capi<span class=accent>.</span></div><div class=tag>PERFORMANCE NOTEBOOK / 0.4</div></nav>"
+        "</style><main><nav><div class=brand>capi<span class=accent>.</span></div><div class=tag>PERFORMANCE NOTEBOOK / " CAPI_VERSION "</div></nav>"
         "<header><div class=eyebrow>LOCAL MEASUREMENTS · REPEATED RUNS</div><h1>Small framework.<br><span class=accent>Measured in requests.</span></h1>"
         "<p>Six real HTTP workloads. Five concurrency levels. Two reactor backends. Repeated measurements, with the raw data attached.</p></header><section class=stats aria-label='Measurement summary'>", out);
     fprintf(out, "<div class=stat><div class=eyebrow>BEST MEDIAN THROUGHPUT</div><div class='number accent'>%.1fk <small>req/s</small></div><p>%s · ", peak / 1000, names[peak_w]);
     escape(backends[peak_b]); fprintf(out, " · %u connections</p></div>", connections[peak_l]);
-    fprintf(out, "<div class=stat><div class=eyebrow>MEASURED REQUESTS</div><div class=number>%.1fM</div><p>180 measured runs · %.1f minutes under measurement</p></div>", (double)requests / 1000000, elapsed / 60);
-    fputs("<div class=stat><div class=eyebrow>FAILED MEASURED RUNS</div><div class=number>0 / 180</div><p>Every request checked for HTTP 200 and complete response length</p></div></section>"
-        "<section aria-labelledby=throughput><div class=section-head><h2 id=throughput>Throughput across concurrency</h2><div class=legend><span>", out);
+    fprintf(out, "<div class=stat><div class=eyebrow>MEASURED REQUESTS</div><div class=number>%.1fM</div><p>%d measured runs · %.1f minutes under measurement</p></div>", (double)requests / 1000000, TOTAL_RUNS, elapsed / 60);
+    fprintf(out, "<div class=stat><div class=eyebrow>FAILED MEASURED RUNS</div><div class=number>0 / %d</div><p>Every request checked for HTTP 200 and complete response length</p></div></section>"
+        "<section aria-labelledby=throughput><div class=section-head><h2 id=throughput>Throughput across concurrency</h2><div class=legend><span>", TOTAL_RUNS);
     escape(backends[0]); fputs("</span><span>", out); escape(backends[1]); fputs("</span></div></div><div class=charts>", out);
     for (int w = 0; w < WORKLOADS; ++w) chart(w);
     fputs("</div><p class=note>Each point is the median of three runs. Y-axes scale independently per workload; connection settings are equally spaced on the X-axis. These are same-host loopback measurements, not a ranking against other frameworks.</p></section>"

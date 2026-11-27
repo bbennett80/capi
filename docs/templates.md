@@ -14,7 +14,7 @@ It is enabled by default as a separate library, and never linked into the core
 implicitly. Disable it with `-DCAPI_WITH_TEMPLATES=OFF`. Installed consumers use:
 
 ```cmake
-find_package(capi 0.4 CONFIG REQUIRED COMPONENTS templates)
+find_package(capi 0.5 CONFIG REQUIRED COMPONENTS templates)
 target_link_libraries(app PRIVATE capi::templates)
 ```
 
@@ -27,14 +27,16 @@ pkg-config consumers use `capi-templates`.
 capi_template_error error;
 capi_template *page = capi_template_load("views/profile.html", &error);
 if (!page) {
-    fprintf(stderr, "template at byte %zu: %s\n", error.offset, error.message);
+    fprintf(stderr, "template:%zu:%zu: %s\n", error.line, error.column, error.message);
     return 1;
 }
 /* Register page as handler data. Free it after the server stops. */
 ```
 
 Or compile in-memory source with `capi_template_compile(source, len, &error)`.
-Source bytes are copied. Error offsets are byte offsets, not line numbers.
+Source bytes are copied. Compile errors report `offset` (byte offset) as well as
+1-based `line` and `column`. `CAPI_OBJECT_FROM(fields)` and `CAPI_LIST_FROM(items)`
+construct objects and lists from fixed-size C arrays without manual length counts.
 
 ```c
 static void profile(capi_ctx *ctx) {

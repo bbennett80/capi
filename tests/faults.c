@@ -36,6 +36,8 @@ static void handle(capi_ctx *ctx) {
     CHECK(capi_str_eq(name, "allocator"));
     char header[701]; memset(header, 'x', 700); header[700] = 0;
     if (capi_set_header(ctx, "X-Large", header)) return;
+    /* Exercise a second arena block so multi-block arena OOM is fault-injected. */
+    if (!capi_alloc(ctx, 2048)) return;
     capi_text(ctx, 200, "");
     capi_printf(ctx, "%04096d", 42);
 }
@@ -68,7 +70,7 @@ static void atomic_router_faults(void) {
         capi_result r = request_text(app, "GET /api/new/1 HTTP/1.1\r\nHost: x\r\n\r\n", 404); capi_result_free(&r);
         r = request_text(app, "GET /api/more HTTP/1.1\r\nHost: x\r\n\r\n", 404); capi_result_free(&r);
         r = request_text(app, "GET /old/1 HTTP/1.1\r\nHost: x\r\n\r\n", 200);
-        CHECK(strstr(r.data, "X-Group: yes")); body_equals(&r, "old"); capi_result_free(&r);
+        CHECK(response_contains(&r, "X-Group: yes")); body_equals(&r, "old"); capi_result_free(&r);
         capi_app_free(app);
     }
     capi_router *parent = capi_router_new(); CHECK(parent); allocation = 0;
@@ -97,7 +99,7 @@ int main(void) {
     size_t baseline = allocation; CHECK(baseline > 4);
     CHECK(finishes == 1 && errors == 0 && cleanups == 1);
     /* These helpers exercise the response and keep the support assertions live. */
-    CHECK(strlen(response_body(&r)) == 4096);
+    CHECK(response_body_view(&r).len == 4096);
     capi_result_free(&r);
     for (size_t i = 1; i <= baseline + 1; ++i) {
         fail_at = i; allocation = errors = finishes = cleanups = 0;
@@ -110,8 +112,6 @@ int main(void) {
             CHECK(errors == 1 && report.error.code == CAPI_ERROR_OUT_OF_MEMORY);
             if (rc == 1) {
                 CHECK(report.status == 500 && report.outcome == CAPI_OUTCOME_DISPATCHED);
-                char *terminated = realloc(r.data, r.len + 1); CHECK(terminated);
-                r.data = terminated; r.data[r.len] = 0;
                 body_equals(&r, "Internal Server Error\n");
             } else {
                 CHECK(rc == -1 && report.status == 0 && report.outcome == CAPI_OUTCOME_ERROR);

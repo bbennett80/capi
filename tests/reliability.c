@@ -79,6 +79,19 @@ static void handler(capi_ctx *ctx) {
         CHECK(f->input_result == CAPI_INPUT_NO_MEMORY); break;
     }
     case 14: capi_text(ctx, 500, "application response"); break;
+    case 15:
+        for (size_t i = 0; i < CAPI_MAX_HEADERS; ++i) {
+            char name[32]; snprintf(name, sizeof(name), "X-H-%zu", i);
+            CHECK(capi_set_header(ctx, name, "v") == 0);
+        }
+        CHECK(capi_set_header(ctx, "X-Overflow", "v") == -1); break;
+    case 16: {
+        char big[200]; memset(big, 'a', sizeof(big) - 1); big[sizeof(big) - 1] = 0;
+        CHECK(capi_set_header(ctx, "X-Big", big) == -1); break;
+    }
+    case 17: CHECK(capi_redirect(ctx, 304, "/new") == -1); break;
+    case 18: CHECK(capi_redirect(ctx, 200, "/new") == -1); break;
+    case 19: CHECK(capi_redirect(ctx, 400, "/new") == -1); break;
     default: capi_text(ctx, 200, "ok"); break;
     }
 }
@@ -93,9 +106,11 @@ static void diagnostics(void) {
         CAPI_ERROR_NONE, CAPI_ERROR_HEADER, CAPI_ERROR_RESERVED_HEADER, CAPI_ERROR_STATUS,
         CAPI_ERROR_UTF8, CAPI_ERROR_ARGUMENT, CAPI_ERROR_RESPONSE_LIMIT, CAPI_ERROR_MEMORY_LIMIT,
         CAPI_ERROR_MEMORY_LIMIT, CAPI_ERROR_APPLICATION, CAPI_ERROR_APPLICATION, CAPI_ERROR_NONE,
-        CAPI_ERROR_NONE, CAPI_ERROR_MEMORY_LIMIT, CAPI_ERROR_NONE
+        CAPI_ERROR_NONE, CAPI_ERROR_MEMORY_LIMIT, CAPI_ERROR_NONE,
+        CAPI_ERROR_HEADER_LIMIT, CAPI_ERROR_HEADER_LIMIT,
+        CAPI_ERROR_STATUS, CAPI_ERROR_STATUS, CAPI_ERROR_STATUS
     };
-    for (int mode = 0; mode < 15; ++mode) {
+    for (int mode = 0; mode < 20; ++mode) {
         fixture f = {.mode = mode}; capi_app *app = app_for(&f);
         capi_limits limits = capi_limits_default();
         CHECK(limits.max_arena_bytes == 1024 * 1024);
@@ -103,6 +118,7 @@ static void diagnostics(void) {
         if (mode == 8 || mode == 11) limits.max_arena_bytes = 4096;
         if (mode == 12) limits.max_arena_bytes = 1;
         if (mode == 13) limits.max_arena_bytes = 1;
+        if (mode == 16) limits.max_header_bytes = 128;
         CHECK(capi_app_limits(app, limits) == 0);
         const char *wire = mode == 13 ? "GET /?value=too-large-for-a-64-byte-arena HTTP/1.1\r\nHost: x\r\n\r\n" :
                                        "GET / HTTP/1.1\r\nHost: x\r\n\r\n";

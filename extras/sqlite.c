@@ -17,6 +17,16 @@ int capi_sqlite_open(const char *path, sqlite3 **db) {
 }
 
 static void finalize(void *stmt) { (void)sqlite3_finalize(stmt); }
+static void reset_stmt(void *stmt) {
+    (void)sqlite3_reset(stmt);
+    (void)sqlite3_clear_bindings(stmt);
+}
+
+int capi_sqlite_use(capi_ctx *ctx, sqlite3_stmt *stmt) {
+    if (!ctx || !stmt) return SQLITE_MISUSE;
+    if (capi_defer(ctx, reset_stmt, stmt)) return SQLITE_NOMEM;
+    return SQLITE_OK;
+}
 
 int capi_sqlite_prepare(capi_ctx *ctx, sqlite3 *db, const char *sql, sqlite3_stmt **stmt) {
     if (!stmt) return SQLITE_MISUSE;
@@ -54,7 +64,22 @@ int capi_sqlite_copy_text(capi_ctx *ctx, sqlite3_stmt *stmt, int column, capi_st
     int size = sqlite3_column_bytes(stmt, column);
     char *copy = capi_alloc(ctx, (size_t)size + 1);
     if (!copy) return SQLITE_NOMEM;
-    memcpy(copy, text, (size_t)size);
+    if (size) memcpy(copy, text, (size_t)size);
+    *value = (capi_str){copy, (size_t)size};
+    return SQLITE_OK;
+}
+
+int capi_sqlite_copy_blob(capi_ctx *ctx, sqlite3_stmt *stmt, int column, capi_str *value) {
+    if (!value) return SQLITE_MISUSE;
+    *value = (capi_str){NULL, 0};
+    if (!ctx || !stmt || !sqlite3_data_count(stmt) || column < 0 || column >= sqlite3_column_count(stmt)) return SQLITE_MISUSE;
+    if (sqlite3_column_type(stmt, column) == SQLITE_NULL) return SQLITE_OK;
+    const void *blob = sqlite3_column_blob(stmt, column);
+    int size = sqlite3_column_bytes(stmt, column);
+    if (size > 0 && !blob) return SQLITE_NOMEM;
+    char *copy = capi_alloc(ctx, (size_t)size + 1);
+    if (!copy) return SQLITE_NOMEM;
+    if (size) memcpy(copy, blob, (size_t)size);
     *value = (capi_str){copy, (size_t)size};
     return SQLITE_OK;
 }

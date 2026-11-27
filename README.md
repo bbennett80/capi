@@ -4,8 +4,8 @@
 
 capi is a C11 web framework for HTTP APIs and small services, with a
 dependency-free core and optional SQLite, HTML template, and worker libraries.
-Write a handler, register a route, start a server. No code generation, runtime,
-package manager, or global application singleton.
+Write a handler, register a route, start a server. No runtime code generation,
+macros-as-DSL, language runtime, package manager, or global application singleton.
 
 ```c
 #include <capi.h>
@@ -148,7 +148,7 @@ cmake --build my-service/build
 ./my-service/build/app
 ```
 
-Installed projects use `find_package(capi 0.4 CONFIG REQUIRED)` and
+Installed projects use `find_package(capi 0.5 CONFIG REQUIRED)` and
 `target_link_libraries(app PRIVATE capi::capi)`. Plain compiler builds can use
 `pkg-config --cflags --libs capi` with the install prefix's `lib/pkgconfig`
 directory on `PKG_CONFIG_PATH`.
@@ -200,7 +200,7 @@ and can be disabled with `-DCAPI_WITH_TEMPLATES=OFF`. Installed apps request the
 components they use:
 
 ```cmake
-find_package(capi 0.4 CONFIG REQUIRED COMPONENTS sqlite templates)
+find_package(capi 0.5 CONFIG REQUIRED COMPONENTS sqlite templates)
 target_link_libraries(app PRIVATE capi::sqlite capi::templates)
 ```
 
@@ -292,7 +292,7 @@ not an independent performance comparison. See [benchmark methodology](docs/perf
 
 ## Scope
 
-capi 0.4 is a compact foundation, with an intentionally small API. Handlers and
+capi 0.5 is a compact foundation, with an intentionally small API. Handlers and
 completions run on one event-loop thread: keep them short and move blocking work
 to an explicitly configured worker pool.
 Scale independent instances behind a proxy. There is no built-in TLS, HTTP/2,

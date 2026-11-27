@@ -66,7 +66,7 @@ static void index_page(capi_ctx *ctx) {
 }
 
 static bool valid_text(capi_str text, size_t maximum, bool required) {
-    if (text.len > maximum || (required && !text.len)) return false;
+    if (text.len > maximum || (required && !text.len) || !capi_utf8_valid(text)) return false;
     for (size_t i = 0; i < text.len; ++i) {
         unsigned char c = (unsigned char)text.data[i];
         if ((c < 32 && c != '\n' && c != '\r' && c != '\t') || c == 127) return false;
@@ -77,7 +77,7 @@ static bool valid_text(capi_str text, size_t maximum, bool required) {
 static void create_note(capi_ctx *ctx) {
     notes_app *notes = capi_data(ctx);
     capi_str title, body;
-    if (capi_form(ctx, "title", &title) != 1 || capi_form(ctx, "body", &body) < 0) {
+    if (capi_form(ctx, "title", &title) != CAPI_INPUT_FOUND || capi_form(ctx, "body", &body) < 0) {
         capi_text(ctx, 400, "Expected a URL-encoded title and body.\n"); return;
     }
     while (title.len && (title.data[0] == ' ' || title.data[0] == '\t' || title.data[0] == '\n' || title.data[0] == '\r')) { ++title.data; --title.len; }
@@ -138,8 +138,8 @@ notes_app *notes_open(const char *database, const char *view_directory, char *er
     if (rc == SQLITE_OK) rc = sqlite3_exec(notes->db,
         "PRAGMA journal_mode=WAL;"
         "CREATE TABLE IF NOT EXISTS notes("
-        "id INTEGER PRIMARY KEY, title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 120),"
-        "body TEXT NOT NULL CHECK(length(body)<=4000),"
+        "id INTEGER PRIMARY KEY, title TEXT NOT NULL CHECK(length(CAST(title AS BLOB)) BETWEEN 1 AND 120),"
+        "body TEXT NOT NULL CHECK(length(CAST(body AS BLOB))<=4000),"
         "created_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%d %H:%M','now')))", NULL, NULL, NULL);
     if (rc != SQLITE_OK) { snprintf(error, capacity, "SQLite: %s", notes->db ? sqlite3_errmsg(notes->db) : "open failed"); goto fail; }
     const char *files[] = {"index.html", "card.html"};
@@ -149,7 +149,7 @@ notes_app *notes_open(const char *database, const char *view_directory, char *er
         int n = snprintf(path, sizeof(path), "%s/%s", view_directory, files[i]);
         if (n < 0 || (size_t)n >= sizeof(path)) { snprintf(error, capacity, "view path too long"); goto fail; }
         *views[i] = capi_template_load(path, &detail);
-        if (!*views[i]) { snprintf(error, capacity, "%s at byte %zu: %s", files[i], detail.offset, detail.message); goto fail; }
+        if (!*views[i]) { snprintf(error, capacity, "%s:%zu:%zu: %s", files[i], detail.line, detail.column, detail.message); goto fail; }
     }
     notes->http = capi_app_new();
     if (!notes->http) { snprintf(error, capacity, "out of memory"); goto fail; }

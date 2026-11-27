@@ -108,7 +108,7 @@ static void isolation_and_atomicity(void) {
     visits = cleaned = 0;
     expect(app, "/api/b", 200, "b"); CHECK(visits == 0 && cleaned == 0);
     expect(app, "/api/missing", 404, NULL); CHECK(visits == 0);
-    capi_result r = call(app, "POST", "/api/a", 405); CHECK(strstr(r.data, "Allow: GET, HEAD, OPTIONS")); capi_result_free(&r); CHECK(visits == 0);
+    capi_result r = call(app, "POST", "/api/a", 405); CHECK(response_contains(&r, "Allow: GET, HEAD, OPTIONS")); capi_result_free(&r); CHECK(visits == 0);
     r = call(app, "OPTIONS", "/api/a", 204); capi_result_free(&r); CHECK(visits == 0);
     r = call(app, "HEAD", "/api/a", 200); body_equals(&r, ""); capi_result_free(&r); CHECK(visits == 1 && cleaned == 1);
     CHECK(capi_router_route(b, CAPI_GET, "/a", handler, "conflict") == 0);

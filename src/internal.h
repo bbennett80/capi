@@ -5,6 +5,8 @@
 #include <stdarg.h>
 #include <stdatomic.h>
 
+enum { CP_BUF_OK = 0, CP_BUF_OOM = -1, CP_BUF_LIMIT = -2 };
+
 typedef struct { char *data; size_t len, cap; } cp_buf;
 typedef struct { capi_str name, value; } cp_header;
 typedef struct { capi_handler handler; void *data; } cp_binding;
@@ -23,12 +25,14 @@ typedef struct cp_route {
     capi_handler handler;
     void *data;
     char *names[CAPI_MAX_PARAMS];
+    size_t name_lens[CAPI_MAX_PARAMS];
     size_t nparams;
     cp_binding *middleware;
     size_t nmiddleware;
 } cp_route;
 typedef struct cp_node {
     char *literal;
+    size_t literal_len;
     struct cp_node *sibling, *children, *param, *wildcard;
     cp_route *routes[CAPI_ANY + 1];
 } cp_node;
@@ -47,6 +51,7 @@ struct capi_app {
     void *not_found_data;
     char error[160];
     atomic_uint_fast64_t next_id;
+    atomic_size_t active_servers;
     capi_error_fn error_handler;
     void *error_data;
     capi_finish_fn finish_handler;
@@ -68,7 +73,6 @@ struct capi_ctx {
     void *data, *state;
     size_t next_middleware;
     size_t next_route_middleware;
-    unsigned depth;
     int status;
     bool failed, close, http10, terminal_called;
     bool *next_used;
@@ -83,23 +87,72 @@ struct capi_ctx {
     char error_operation[64];
 };
 
+typedef struct { uint64_t key; bool read, write, error; } cp_event;
+typedef struct { int fd; uint64_t key; bool writing; } cp_poll_entry;
+struct pollfd;
+typedef struct cp_reactor {
+    int fd;
+    struct pollfd *pollfds;
+    uint64_t *pollkeys;
+    size_t pollcap;
+} cp_reactor;
+
+/* buffer.c */
+int cp_buf_reserve(cp_buf *buf, size_t extra, size_t limit);
 int cp_buf_append(cp_buf *buf, const void *data, size_t len, size_t limit);
 int cp_buf_printf(cp_buf *buf, size_t limit, const char *fmt, ...) CAPI_PRINTF(3, 4);
+void cp_buf_shrink(cp_buf *buf, size_t threshold);
 void cp_arena_free(cp_arena *arena);
+char *cp_copystr(const char *s, size_t len);
+int cp_caseeq_n(capi_str value, const char *str, size_t len);
 int cp_caseeq(capi_str value, const char *str);
+#define CP_CASEEQ_LIT(v, lit) cp_caseeq_n((v), (lit), sizeof(lit) - 1)
+
+/* trie.c */
+void cp_free_node(cp_node *node, bool root);
+capi_app *cp_clone_app_routes(const capi_app *app);
+int cp_route_validate(capi_method method, const char *path, capi_handler handler, char *error, size_t error_cap);
+int cp_route_register(capi_app *app, capi_method method, const char *path, capi_handler handler,
+                      void *data, const cp_binding *middleware, size_t nmiddleware);
+bool cp_node_terminal(const cp_node *node);
+cp_node *cp_route_match(cp_node *node, const char *p, size_t len, bool segment,
+                        capi_str captures[CAPI_MAX_PARAMS], size_t n);
+
+/* response.c */
+const char *cp_reason(int status);
+int cp_serialize_head(capi_ctx *ctx, cp_buf *head, size_t *body_length);
+int cp_serialize(capi_ctx *ctx, cp_buf *wire);
+
+/* http.c */
 int cp_token(unsigned char c);
-int cp_parse(capi_ctx *ctx, const char *data, size_t len, size_t *consumed);
+int cp_parse(capi_ctx *ctx, const char *data, size_t len, size_t *consumed, size_t *scan_offset);
+
+/* reactor.c */
+int cp_reactor_open(cp_reactor *r, size_t max_connections);
+void cp_reactor_close(cp_reactor *r);
+int cp_reactor_watch_readonly(cp_reactor *r, int fd, uint64_t key);
+void cp_reactor_unwatch_readonly(cp_reactor *r, int fd);
+int cp_reactor_watch(cp_reactor *r, int fd, uint64_t key, bool writing, bool add);
+void cp_reactor_unwatch(cp_reactor *r, int fd);
+int cp_reactor_wait(cp_reactor *r, cp_event *events, int max_events, int timeout_ms,
+                    const cp_poll_entry *entries, size_t nentries);
+bool cp_reactor_uses_poll(void);
+
+/* capi.c */
+int cp_app_error(capi_app *app, const char *message);
+bool cp_app_frozen(const capi_app *app);
 int cp_process(capi_app *app, const char *data, size_t len, cp_buf *body,
                cp_buf *wire, size_t *consumed, bool *close);
 int cp_request_begin(capi_ctx *ctx, capi_app *app, const char *data, size_t len,
-                     cp_buf *body, size_t *consumed, capi_server *server, void *connection, uint64_t started_ms);
+                     cp_buf *body, size_t *consumed, size_t *scan_offset,
+                     capi_server *server, void *connection, uint64_t started_ms);
 int cp_request_finish(capi_ctx *ctx, cp_buf *wire, bool *close);
+int cp_request_finish_parts(capi_ctx *ctx, cp_buf *head, size_t *body_length, bool *close);
 void cp_request_dispose(capi_ctx *ctx);
+
+/* observe.c */
 void cp_fail(capi_ctx *ctx, capi_error_code code, const char *operation, int system_error);
 void cp_request_identify(capi_ctx *ctx);
 void cp_request_observe(capi_ctx *ctx, capi_outcome outcome, size_t sent, size_t response_bytes);
 uint64_t cp_now_ms(void);
-capi_app *cp_clone_app_routes(const capi_app *app);
-int cp_route_register(capi_app *app, capi_method method, const char *path, capi_handler handler,
-                      void *data, const cp_binding *middleware, size_t nmiddleware);
 #endif

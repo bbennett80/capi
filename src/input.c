@@ -68,15 +68,51 @@ static capi_input_result pairs(capi_ctx *ctx, capi_str input, const char *name, 
 capi_input_result capi_query(capi_ctx *ctx, const char *name, capi_str *value) {
     return pairs(ctx, ctx ? ctx->query : (capi_str){NULL, 0}, name, value);
 }
-capi_input_result capi_form(capi_ctx *ctx, const char *name, capi_str *value) {
-    if (value) *value = (capi_str){NULL, 0};
-    if (!ctx || !name || !value) return CAPI_INPUT_ARGUMENT;
+static bool is_form_content_type(const capi_ctx *ctx) {
     capi_str type = capi_header(ctx, "Content-Type");
     size_t end = 0;
     while (end < type.len && type.data[end] != ';') ++end;
     while (end && (type.data[end - 1] == ' ' || type.data[end - 1] == '\t')) --end;
-    if (!cp_caseeq((capi_str){type.data, end}, "application/x-www-form-urlencoded")) return CAPI_INPUT_CONTENT_TYPE;
+    return CP_CASEEQ_LIT(((capi_str){type.data, end}), "application/x-www-form-urlencoded") != 0;
+}
+capi_input_result capi_form(capi_ctx *ctx, const char *name, capi_str *value) {
+    if (value) *value = (capi_str){NULL, 0};
+    if (!ctx || !name || !value) return CAPI_INPUT_ARGUMENT;
+    if (!is_form_content_type(ctx)) return CAPI_INPUT_CONTENT_TYPE;
     return pairs(ctx, ctx->body, name, value);
+}
+static capi_input_result next_pair(capi_ctx *ctx, capi_str input, capi_cursor *cursor, capi_str *name, capi_str *value) {
+    if (name) *name = (capi_str){NULL, 0};
+    if (value) *value = (capi_str){NULL, 0};
+    if (!ctx || !cursor || !name || !value) return CAPI_INPUT_ARGUMENT;
+    if (cursor->offset >= input.len) return CAPI_INPUT_MISSING;
+    size_t at = cursor->offset, end = at;
+    while (end < input.len && input.data[end] != '&') ++end;
+    size_t eq = at;
+    while (eq < end && input.data[eq] != '=') ++eq;
+    capi_str raw_key = {input.data + at, eq - at};
+    size_t vstart = eq < end ? eq + 1 : end;
+    capi_str raw_val = {input.data + vstart, end - vstart};
+    size_t klen = 0, vlen = 0;
+    if (decode(raw_key, NULL, &klen) || decode(raw_val, NULL, &vlen)) return CAPI_INPUT_ENCODING;
+    char *buf = capi_alloc(ctx, klen + 1 + vlen + 1);
+    if (!buf) return CAPI_INPUT_NO_MEMORY;
+    char *kcopy = buf, *vcopy = buf + klen + 1;
+    if (decode(raw_key, kcopy, &klen) || decode(raw_val, vcopy, &vlen)) return CAPI_INPUT_ENCODING;
+    cursor->offset = end < input.len ? end + 1 : input.len;
+    *name = (capi_str){kcopy, klen};
+    *value = (capi_str){vcopy, vlen};
+    return CAPI_INPUT_FOUND;
+}
+capi_input_result capi_query_next(capi_ctx *ctx, capi_cursor *cursor, capi_str *name, capi_str *value) {
+    return next_pair(ctx, ctx ? ctx->query : (capi_str){NULL, 0}, cursor, name, value);
+}
+capi_input_result capi_form_next(capi_ctx *ctx, capi_cursor *cursor, capi_str *name, capi_str *value) {
+    if (name) *name = (capi_str){NULL, 0};
+    if (value) *value = (capi_str){NULL, 0};
+    if (!ctx || !cursor || !name || !value) return CAPI_INPUT_ARGUMENT;
+    if (!is_form_content_type(ctx)) return CAPI_INPUT_CONTENT_TYPE;
+    return next_pair(ctx, ctx->body, cursor, name, value);
 }
 
 capi_input_result capi_str_i64(capi_str input, int64_t minimum, int64_t maximum, int64_t *value) {

@@ -23,7 +23,7 @@ static void run(const char *source, capi_value data, const char *expected) {
     CHECK(capi_route(app, CAPI_GET, "/", render, &f) == 0);
     capi_result r = request_text(app, "GET / HTTP/1.1\r\nHost: test\r\n\r\n", 200);
     CHECK(f.render_result == 0);
-    CHECK(strstr(r.data, "Content-Type: text/html; charset=utf-8\r\n"));
+    CHECK(response_contains(&r, "Content-Type: text/html; charset=utf-8\r\n"));
     body_equals(&r, expected);
     capi_result_free(&r); capi_app_free(app); capi_template_free(view);
 }
@@ -34,8 +34,15 @@ static void compiler_errors(void) {
         capi_template_error error;
         CHECK(capi_template_compile(invalid[i], strlen(invalid[i]), &error) == NULL);
         CHECK(error.message[0]); CHECK(error.offset <= strlen(invalid[i]));
+        CHECK(error.line >= 1 && error.column >= 1);
     }
     capi_template_error error;
+    const char *multiline = "line1\n  {{#open}}\nline3";
+    CHECK(capi_template_compile(multiline, strlen(multiline), &error) == NULL);
+    CHECK(error.offset == 8 && error.line == 2 && error.column == 3);
+    const char *bad_close = "a\nb\n  {{#x}}ok{{/y}}";
+    CHECK(capi_template_compile(bad_close, strlen(bad_close), &error) == NULL);
+    CHECK(error.line == 3 && error.column == 11);
     CHECK(capi_template_compile(NULL, 1, &error) == NULL);
     CHECK(capi_template_compile("x", 1024 * 1024 + 1, &error) == NULL);
     CHECK(capi_template_load("/this/template/does/not/exist", &error) == NULL);

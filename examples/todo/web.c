@@ -63,14 +63,14 @@ static void render_page(capi_ctx *ctx, int status, const char *error) {
     capi_field fields[] = {
         {"todos", capi_value_list(rows, count)}, {"total", capi_value_int(total)},
         {"done", capi_value_int(done)}, {"active", capi_value_int(active)},
-        {"progress", capi_value_int(total ? (int64_t)((double)done / (double)total * 100.0) : 0)},
+        {"progress", capi_value_int(total ? (done * 100) / total : 0)},
         {"filter", capi_value_text(filter)}, {"all_filter", capi_value_bool(!strcmp(filter, "all"))},
         {"active_filter", capi_value_bool(!strcmp(filter, "active"))},
         {"completed_filter", capi_value_bool(!strcmp(filter, "completed"))},
         {"has_more", capi_value_bool(matches > 100)}, {"empty_title", capi_value_text(empty_title)},
         {"empty_text", capi_value_text(empty_text)}, {"error", capi_value_text(error)}
     };
-    capi_value model = capi_value_object(fields, sizeof(fields) / sizeof(fields[0]));
+    capi_value model = CAPI_OBJECT_FROM(fields);
     capi_render(ctx, status, web->page, &model);
 }
 static void home(capi_ctx *ctx) { render_page(ctx, 200, ""); }
@@ -132,7 +132,7 @@ todo_web *todo_web_new(sqlite3 *db, const char *views, char *error, size_t capac
     int n = snprintf(path, sizeof(path), "%s/index.html", views);
     if (n < 0 || (size_t)n >= sizeof(path)) { snprintf(error, capacity, "view path too long"); goto fail; }
     web->page = capi_template_load(path, &detail);
-    if (!web->page) { snprintf(error, capacity, "index.html at byte %zu: %s", detail.offset, detail.message); goto fail; }
+    if (!web->page) { snprintf(error, capacity, "index.html:%zu:%zu: %s", detail.line, detail.column, detail.message); goto fail; }
     n = snprintf(path, sizeof(path), "%s/style.css", views);
     if (n < 0 || (size_t)n >= sizeof(path)) { snprintf(error, capacity, "style path too long"); goto fail; }
     FILE *file = fopen(path, "rb");

@@ -4,8 +4,17 @@
 #include <string.h>
 
 int cp_token(unsigned char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-           (c >= '0' && c <= '9') || (c && strchr("!#$%&'*+-.^_`|~", c) != NULL);
+    static const unsigned char table[256] = {
+        ['!']=1,['#']=1,['$']=1,['%']=1,['&']=1,['\'']=1,['*']=1,['+']=1,['-']=1,['.']=1,
+        ['0']=1,['1']=1,['2']=1,['3']=1,['4']=1,['5']=1,['6']=1,['7']=1,['8']=1,['9']=1,
+        ['A']=1,['B']=1,['C']=1,['D']=1,['E']=1,['F']=1,['G']=1,['H']=1,['I']=1,['J']=1,
+        ['K']=1,['L']=1,['M']=1,['N']=1,['O']=1,['P']=1,['Q']=1,['R']=1,['S']=1,['T']=1,
+        ['U']=1,['V']=1,['W']=1,['X']=1,['Y']=1,['Z']=1,['^']=1,['_']=1,['`']=1,
+        ['a']=1,['b']=1,['c']=1,['d']=1,['e']=1,['f']=1,['g']=1,['h']=1,['i']=1,['j']=1,
+        ['k']=1,['l']=1,['m']=1,['n']=1,['o']=1,['p']=1,['q']=1,['r']=1,['s']=1,['t']=1,
+        ['u']=1,['v']=1,['w']=1,['x']=1,['y']=1,['z']=1,['|']=1,['~']=1
+    };
+    return table[c];
 }
 
 static const char *crlf(const char *p, const char *end) {
@@ -32,15 +41,21 @@ static int has_token(capi_str value, const char *token) {
 
 /* Returns 0 incomplete, 1 parsed, otherwise an HTTP status. No allocation.
  * Framing is intentionally strict: one Content-Length; no transfer coding. */
-int cp_parse(capi_ctx *ctx, const char *data, size_t len, size_t *consumed) {
+int cp_parse(capi_ctx *ctx, const char *data, size_t len, size_t *consumed, size_t *scan_offset) {
     size_t headlen = 0, content_length = 0;
     bool seen_length = false, transfer = false, expect = false;
     const char *end, *line, *p, *space, *version;
     *consumed = 0;
-    for (size_t i = 0; i + 3 < len && i < ctx->app->limits.max_header_bytes; ++i) {
+    size_t start = scan_offset ? *scan_offset : 0;
+    if (start > len) start = 0;
+    for (size_t i = start; i + 3 < len && i < ctx->app->limits.max_header_bytes; ++i) {
         if (memcmp(data + i, "\r\n\r\n", 4) == 0) { headlen = i + 4; break; }
     }
-    if (!headlen) return len >= ctx->app->limits.max_header_bytes ? 431 : 0;
+    if (!headlen) {
+        if (scan_offset) *scan_offset = len >= 3 ? len - 3 : 0;
+        return len >= ctx->app->limits.max_header_bytes ? 431 : 0;
+    }
+    if (scan_offset) *scan_offset = 0;
     if (headlen > ctx->app->limits.max_header_bytes) return 431;
     end = data + headlen;
     line = crlf(data, end);
@@ -83,11 +98,11 @@ int cp_parse(capi_ctx *ctx, const char *data, size_t len, size_t *consumed) {
             if (((unsigned char)*q < 32 && *q != '\t') || (unsigned char)*q == 127) return 400;
         cp_header h = {{p, (size_t)(colon - p)}, {value, (size_t)(stop - value)}};
         ctx->headers[ctx->nheaders++] = h;
-        if (cp_caseeq(h.name, "host")) {
+        if (CP_CASEEQ_LIT(h.name, "host")) {
             if (++hosts > 1 || !h.value.len) return 400;
             for (size_t i = 0; i < h.value.len; ++i)
                 if ((unsigned char)h.value.data[i] <= 32 || h.value.data[i] == ',') return 400;
-        } else if (cp_caseeq(h.name, "content-length")) {
+        } else if (CP_CASEEQ_LIT(h.name, "content-length")) {
             if (seen_length || !h.value.len) return 400;
             seen_length = true;
             for (size_t i = 0; i < h.value.len; ++i) {
@@ -96,8 +111,8 @@ int cp_parse(capi_ctx *ctx, const char *data, size_t len, size_t *consumed) {
                 if (content_length > (SIZE_MAX - (size_t)(digit - '0')) / 10) return 413;
                 content_length = content_length * 10 + (size_t)(digit - '0');
             }
-        } else if (cp_caseeq(h.name, "transfer-encoding")) transfer = true;
-        else if (cp_caseeq(h.name, "expect")) expect = true;
+        } else if (CP_CASEEQ_LIT(h.name, "transfer-encoding")) transfer = true;
+        else if (CP_CASEEQ_LIT(h.name, "expect")) expect = true;
         p = line + 2;
     }
     if (!ctx->http10 && hosts != 1) return 400;
@@ -110,7 +125,7 @@ int cp_parse(capi_ctx *ctx, const char *data, size_t len, size_t *consumed) {
     *consumed = headlen + content_length;
     bool keepalive = false, close = false;
     for (size_t i = 0; i < ctx->nheaders; ++i) {
-        if (!cp_caseeq(ctx->headers[i].name, "connection")) continue;
+        if (!CP_CASEEQ_LIT(ctx->headers[i].name, "connection")) continue;
         keepalive |= has_token(ctx->headers[i].value, "keep-alive") != 0;
         close |= has_token(ctx->headers[i].value, "close") != 0;
     }

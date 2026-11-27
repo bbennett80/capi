@@ -42,16 +42,22 @@ thread accepts connections and runs handlers/completions. Requests on each conne
 sequentially, and pipelined responses preserve order. Each event has a bounded
 read/write budget to prevent one busy connection monopolizing the loop.
 
-The implementation reads until one complete request is ready, buffers its
-response, then stops reading until that response drains. A connection can hold
-up to the configured header plus body limit of input and up to the configured
-response body plus response headers of output. Temporary handler output is
-also buffered separately; plan for roughly input + twice the response size,
-plus request arena allocations, at a connection's peak. Buffers grow lazily
-and are retained for keep-alive reuse, then freed when the connection closes.
-There is no automatic shrink policy. A request context is allocated lazily per
-connection and reused across requests. Its arena and input views are retained
-through asynchronous work, including after cancellation closes the socket.
+The implementation reads until one complete request is ready, serializes its
+response headers into a small header buffer, and transmits headers plus body
+using vectored I/O (`sendmsg`/`writev`) without copying the response body a
+second time. On fast connections, an optimistic nonblocking write attempts to
+drain immediately before arming write readiness. A connection can hold up to the
+configured header plus body limit of input and up to the configured response
+body plus response headers of output, plus request arena allocations. Buffers
+grow lazily for keep-alive reuse and shrink when oversized buffers return to
+idle keep-alive, then are freed when the connection closes. A request context is
+allocated lazily per connection and reused across requests. Its arena and input
+views are retained through asynchronous work, including after cancellation
+closes the socket.
+
+On Linux and modern macOS/BSD, `MSG_NOSIGNAL` or `SO_NOSIGPIPE` suppresses
+`SIGPIPE` on socket writes. On other POSIX platforms lacking both flags, install
+`SIG_IGN` for `SIGPIPE` at process startup.
 
 `max_connections` bounds accepted sockets (maximum 65536); it does not preallocate
 body buffers. At capacity, newly accepted sockets close immediately. OS file

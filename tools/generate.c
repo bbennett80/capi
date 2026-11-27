@@ -1,5 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
 #define _DARWIN_C_SOURCE
+#endif
 #include "generate.h"
 #include <stddef.h>
 #include "scaffold_templates.h"
@@ -13,17 +15,32 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-enum { MAX_FIELDS = 16, MAX_RESOURCES = 64, NAME_SIZE = 33 };
+enum { MAX_FIELDS = 16, MAX_RESOURCES = 64, NAME_SIZE = 33, MAX_BUF_SIZE = 65536 };
 static const char marker[] = "capi-sqlite-project-v1\n";
 typedef struct { char name[NAME_SIZE]; const char *kind; size_t maximum; } field;
-typedef struct { char data[8192]; size_t len; bool failed; } buffer;
+typedef struct { char *data; size_t len, cap; bool failed; } buffer;
+static void buf_free(buffer *b) { free(b->data); *b = (buffer){0}; }
 static void append(buffer *b, const char *format, ...) {
     if (b->failed) return;
-    va_list ap; va_start(ap, format);
-    int n = vsnprintf(b->data + b->len, sizeof(b->data) - b->len, format, ap);
+    va_list ap, copy;
+    va_start(ap, format); va_copy(copy, ap);
+    int n = vsnprintf(NULL, 0, format, copy);
+    va_end(copy);
+    if (n < 0 || (size_t)n > MAX_BUF_SIZE || b->len > MAX_BUF_SIZE - (size_t)n) {
+        va_end(ap); b->failed = true; return;
+    }
+    size_t needed = b->len + (size_t)n + 1;
+    if (needed > b->cap) {
+        size_t cap = b->cap ? b->cap : 256;
+        while (cap < needed) cap *= 2;
+        if (cap > MAX_BUF_SIZE + 1) cap = MAX_BUF_SIZE + 1;
+        char *p = realloc(b->data, cap);
+        if (!p) { va_end(ap); b->failed = true; return; }
+        b->data = p; b->cap = cap;
+    }
+    vsnprintf(b->data + b->len, (size_t)n + 1, format, ap);
     va_end(ap);
-    if (n < 0 || (size_t)n >= sizeof(b->data) - b->len) b->failed = true;
-    else b->len += (size_t)n;
+    b->len += (size_t)n;
 }
 static bool identifier(const char *s) {
     size_t len = strlen(s);
@@ -106,16 +123,20 @@ int cli_routes(void) {
     puts("\nGenerated resources only; inspect main.c for custom routes. HEAD/OPTIONS are automatic.");
     return 0;
 }
-static buffer quoted(const buffer *sql) {
-    buffer b = {0}; append(&b, "\"");
+static void quote_sql(buffer *out, const buffer *sql) {
+    *out = (buffer){0};
+    if (sql->failed) { out->failed = true; return; }
+    append(out, "\"");
     for (size_t i = 0; i < sql->len; ++i) {
-        if (sql->data[i] == '"' || sql->data[i] == '\\') append(&b, "\\");
-        append(&b, "%c", sql->data[i]);
+        if (sql->data[i] == '"' || sql->data[i] == '\\') append(out, "\\");
+        append(out, "%c", sql->data[i]);
     }
-    append(&b, "\""); b.failed = b.failed || sql->failed; return b;
+    append(out, "\"");
 }
 static int render(FILE *file, const char *name, field *fields, size_t count) {
     buffer columns = {0}, definitions = {0}, schema = {0}, one = {0}, list = {0}, insert = {0}, update = {0}, delete = {0};
+    buffer sql[6] = {{0}};
+    int rc = -1;
     append(&columns, "\"id\"");
     append(&schema, "CREATE TABLE IF NOT EXISTS \"%s\"(\"id\" INTEGER PRIMARY KEY AUTOINCREMENT CHECK(\"id\">0)", name);
     append(&insert, "INSERT INTO \"%s\"(", name);
@@ -133,16 +154,19 @@ static int render(FILE *file, const char *name, field *fields, size_t count) {
         append(&update, "%s\"%s\"=CASE WHEN ?%zu THEN ?%zu ELSE \"%s\" END", i ? "," : "", f->name, i * 2 + 1, i * 2 + 2, f->name);
     }
     append(&schema, ")");
-    append(&one, "SELECT %s FROM \"%s\" WHERE \"id\"=?1", columns.data, name);
-    append(&list, "SELECT %s FROM \"%s\" ORDER BY \"id\" DESC LIMIT ?1 OFFSET ?2", columns.data, name);
+    if (!columns.failed) {
+        append(&one, "SELECT %s FROM \"%s\" WHERE \"id\"=?1", columns.data, name);
+        append(&list, "SELECT %s FROM \"%s\" ORDER BY \"id\" DESC LIMIT ?1 OFFSET ?2", columns.data, name);
+    }
     append(&insert, ") VALUES(");
     for (size_t i = 0; i < count; ++i) append(&insert, "%s?%zu", i ? "," : "", i + 1);
     append(&insert, ")");
     append(&update, " WHERE \"id\"=?%zu", count * 2 + 1);
     append(&delete, "DELETE FROM \"%s\" WHERE \"id\"=?1", name);
-    buffer sql[] = {quoted(&schema), quoted(&one), quoted(&list), quoted(&insert), quoted(&update), quoted(&delete)};
-    if (columns.failed || definitions.failed) { errno = EOVERFLOW; return -1; }
-    for (size_t i = 0; i < 6; ++i) if (sql[i].failed) { errno = EOVERFLOW; return -1; }
+    quote_sql(&sql[0], &schema); quote_sql(&sql[1], &one); quote_sql(&sql[2], &list);
+    quote_sql(&sql[3], &insert); quote_sql(&sql[4], &update); quote_sql(&sql[5], &delete);
+    if (columns.failed || definitions.failed) { errno = EOVERFLOW; goto done; }
+    for (size_t i = 0; i < 6; ++i) if (sql[i].failed) { errno = EOVERFLOW; goto done; }
     const char *tokens[] = {"@RESOURCE@", "@FIELDS@", "@SCHEMA@", "@SELECT_ONE@", "@SELECT_LIST@", "@INSERT@", "@UPDATE@", "@DELETE@"};
     const char *values[] = {name, definitions.data, sql[0].data, sql[1].data, sql[2].data, sql[3].data, sql[4].data, sql[5].data};
     for (const char *const *line = resource_template; *line; ++line) {
@@ -150,26 +174,38 @@ static int render(FILE *file, const char *name, field *fields, size_t count) {
         while (*p) {
             size_t i;
             for (i = 0; i < 8; ++i) if (!strncmp(p, tokens[i], strlen(tokens[i]))) break;
-            if (i < 8) { if (fputs(values[i], file) < 0) return -1; p += strlen(tokens[i]); }
-            else if (fputc(*p++, file) == EOF) return -1;
+            if (i < 8) { if (fputs(values[i], file) < 0) goto done; p += strlen(tokens[i]); }
+            else if (fputc(*p++, file) == EOF) goto done;
         }
     }
-    return 0;
+    rc = 0;
+done:
+    buf_free(&columns); buf_free(&definitions); buf_free(&schema); buf_free(&one);
+    buf_free(&list); buf_free(&insert); buf_free(&update); buf_free(&delete);
+    for (size_t i = 0; i < 6; ++i) buf_free(&sql[i]);
+    return rc;
 }
 int cli_generate(int argc, char **argv) {
-    if (argc == 1 && (!strcmp(argv[0], "--help") || !strcmp(argv[0], "help"))) {
+    if (argc == 1 && (!strcmp(argv[0], "--help") || !strcmp(argv[0], "-h") || !strcmp(argv[0], "help"))) {
         puts("usage: capi generate resource <plural_name> <field[:string|text|integer|boolean]>... [--dry-run]\n"
              "Example: capi generate resource posts title:string body:text published:boolean");
         return 0;
     }
-    bool dry_run = argc > 0 && !strcmp(argv[argc - 1], "--dry-run");
-    if (dry_run) --argc;
-    if (argc < 3 || strcmp(argv[0], "resource") || !identifier(argv[1]) || !strncmp(argv[1], "sqlite_", 7) || argc - 2 > MAX_FIELDS) {
+    bool dry_run = false;
+    char *pos[MAX_FIELDS + 4];
+    int npos = 0;
+    for (int i = 0; i < argc; ++i) {
+        if (!strcmp(argv[i], "--dry-run")) { dry_run = true; continue; }
+        if (npos >= MAX_FIELDS + 4) { npos = MAX_FIELDS + 4; break; }
+        pos[npos++] = argv[i];
+    }
+    if (npos < 3 || strcmp(pos[0], "resource") || !identifier(pos[1]) || !strncmp(pos[1], "sqlite_", 7) || npos - 2 > MAX_FIELDS) {
         fputs("usage: capi generate resource <plural_name> <field[:string|text|integer|boolean]>... [--dry-run]\nNames: lowercase ASCII identifiers, 1-32 bytes; maximum 16 fields; sqlite_ is reserved.\n", stderr); return 1;
     }
-    field fields[MAX_FIELDS] = {0}; size_t count = (size_t)argc - 2;
+    const char *resource_name = pos[1];
+    field fields[MAX_FIELDS] = {0}; size_t count = (size_t)npos - 2;
     for (size_t i = 0; i < count; ++i) {
-        const char *spec = argv[i + 2], *colon = strchr(spec, ':');
+        const char *spec = pos[i + 2], *colon = strchr(spec, ':');
         size_t len = colon ? (size_t)(colon - spec) : strlen(spec);
         if (!len || len >= NAME_SIZE) goto bad_field;
         memcpy(fields[i].name, spec, len); fields[i].name[len] = 0;
@@ -197,17 +233,17 @@ int cli_generate(int argc, char **argv) {
     }
     if (load_manifest(resources, &nresources)) { if (lock >= 0) close(lock); return 1; }
     char header[96], source[96];
-    snprintf(header, sizeof(header), "resources/%s.h", argv[1]);
-    snprintf(source, sizeof(source), "resources/%s.c", argv[1]);
+    snprintf(header, sizeof(header), "resources/%s.h", resource_name);
+    snprintf(source, sizeof(source), "resources/%s.c", resource_name);
     struct stat st;
     bool exists = false;
-    for (size_t i = 0; i < nresources; ++i) if (!strcmp(resources[i], argv[1])) exists = true;
+    for (size_t i = 0; i < nresources; ++i) if (!strcmp(resources[i], resource_name)) exists = true;
     if (exists || nresources == MAX_RESOURCES || lstat(header, &st) == 0 || errno != ENOENT || lstat(source, &st) == 0 || errno != ENOENT) {
         fputs("capi: resource exists, output path is unavailable, or 64-resource limit reached; nothing overwritten\n", stderr);
         if (lock >= 0) close(lock);
         return 1;
     }
-    if (dry_run) { printf("Would create %s and %s; register in .capi/resources\n", source, header); print_routes(argv[1]); return 0; }
+    if (dry_run) { printf("Would create %s and %s; register in .capi/resources\n", source, header); print_routes(resource_name); return 0; }
     bool made_header = false, made_source = false;
     char temporary[] = ".capi/resources.tmp.XXXXXX";
     int fd = mkstemp(temporary);
@@ -215,22 +251,26 @@ int cli_generate(int argc, char **argv) {
     FILE *manifest = fdopen(fd, "w");
     if (!manifest) { close(fd); goto fail; }
     for (size_t i = 0; i < nresources; ++i) fprintf(manifest, "%s\n", resources[i]);
-    fprintf(manifest, "%s\n", argv[1]);
+    fprintf(manifest, "%s\n", resource_name);
     bool failed = ferror(manifest) != 0;
     if (fclose(manifest)) failed = true;
     if (failed) goto fail;
     FILE *file = fopen(header, "wx"); if (!file) goto fail;
     made_header = true;
-    int rc = fprintf(file, "#ifndef RESOURCE_%s_H\n#define RESOURCE_%s_H\n#include <capi_sqlite.h>\nCAPI_NODISCARD int resource_%s_register(capi_app *app, sqlite3 *db);\n#endif\n", argv[1], argv[1], argv[1]);
+    int rc = fprintf(file,
+        "#ifndef RESOURCE_%s_H\n#define RESOURCE_%s_H\n#include <capi_sqlite.h>\n"
+        "CAPI_NODISCARD capi_router *resource_%s_router(sqlite3 *db);\n"
+        "CAPI_NODISCARD int resource_%s_register(capi_app *app, sqlite3 *db);\n#endif\n",
+        resource_name, resource_name, resource_name, resource_name);
     if (fclose(file)) rc = -1;
     if (rc < 0) goto fail;
     file = fopen(source, "wx"); if (!file) goto fail;
     made_source = true;
-    rc = render(file, argv[1], fields, count);
+    rc = render(file, resource_name, fields, count);
     if (fclose(file)) rc = -1;
     if (rc || rename(temporary, ".capi/resources")) goto fail;
     close(lock);
-    printf("Created %s and %s\nRegistered /%s. Build with: cmake --build build\n", source, header, argv[1]);
+    printf("Created %s and %s\nRegistered /%s. Build with: cmake --build build\n", source, header, resource_name);
     return 0;
 fail:
     fprintf(stderr, "capi: generation failed: %s; manifest unchanged\n", strerror(errno));

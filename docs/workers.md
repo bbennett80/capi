@@ -25,7 +25,7 @@ CMake for system threads. The core does not link or create a worker pool.
 Installed consumers use:
 
 ```cmake
-find_package(capi 0.4 CONFIG REQUIRED COMPONENTS workers)
+find_package(capi 0.5 CONFIG REQUIRED COMPONENTS workers)
 target_link_libraries(app PRIVATE capi::workers)
 ```
 

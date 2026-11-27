@@ -34,25 +34,10 @@ static void database_error(capi_ctx *ctx, sqlite3 *db, int rc) {
     }
 }
 static bool valid_text(capi_str s) {
-    size_t i = 0;
-    while (i < s.len) {
-        unsigned char c = (unsigned char)s.data[i++];
-        if (c < 128) {
-            if ((c < 32 && c != '\n' && c != '\r' && c != '\t') || c == 127) return false;
-            continue;
-        }
-        unsigned remaining, code, minimum;
-        if (c >= 0xc2 && c <= 0xdf) { remaining = 1; code = c & 31U; minimum = 0x80; }
-        else if (c >= 0xe0 && c <= 0xef) { remaining = 2; code = c & 15U; minimum = 0x800; }
-        else if (c >= 0xf0 && c <= 0xf4) { remaining = 3; code = c & 7U; minimum = 0x10000; }
-        else return false;
-        if (s.len - i < remaining) return false;
-        while (remaining--) {
-            c = (unsigned char)s.data[i++];
-            if ((c & 0xc0U) != 0x80U) return false;
-            code = (code << 6) | (c & 63U);
-        }
-        if (code < minimum || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return false;
+    if (!capi_utf8_valid(s)) return false;
+    for (size_t i = 0; i < s.len; ++i) {
+        unsigned char c = (unsigned char)s.data[i];
+        if ((c < 32 && c != '\n' && c != '\r' && c != '\t') || c == 127) return false;
     }
     return true;
 }
@@ -171,7 +156,7 @@ static void create_action(capi_ctx *ctx) {
     char location[96]; snprintf(location, sizeof(location), "/@RESOURCE@/%" PRId64, id);
     if (capi_set_header(ctx, "Location", location) || !respond_one(ctx, db, id, 201)) return;
     rc = capi_sqlite_commit(tx);
-    if (rc != SQLITE_OK) database_error(ctx, db, rc);
+    if (rc != SQLITE_OK) { capi_remove_header(ctx, "Location"); database_error(ctx, db, rc); }
 }
 static void update_action(capi_ctx *ctx) {
     int64_t id;
@@ -194,7 +179,7 @@ static void update_action(capi_ctx *ctx) {
     if (!sqlite3_changes(db)) { problem(ctx, 404, "Resource not found"); return; }
     if (!respond_one(ctx, db, id, 200)) return;
     rc = capi_sqlite_commit(tx);
-    if (rc != SQLITE_OK) database_error(ctx, db, rc);
+    if (rc != SQLITE_OK) { capi_remove_header(ctx, "Location"); database_error(ctx, db, rc); }
 }
 static void destroy_action(capi_ctx *ctx) {
     int64_t id;
@@ -212,6 +197,20 @@ static void destroy_action(capi_ctx *ctx) {
     rc = capi_sqlite_commit(tx);
     if (rc != SQLITE_OK) { database_error(ctx, db, rc); return; }
     capi_status(ctx, 204);
+}
+capi_router *resource_@RESOURCE@_router(sqlite3 *db) {
+    capi_router *router = capi_router_new();
+    if (!router) return NULL;
+    if (capi_router_route(router, CAPI_GET, "", index_action, db) ||
+        capi_router_route(router, CAPI_GET, "/:id", show_action, db) ||
+        capi_router_route(router, CAPI_POST, "", create_action, db) ||
+        capi_router_route(router, CAPI_PUT, "/:id", update_action, db) ||
+        capi_router_route(router, CAPI_PATCH, "/:id", update_action, db) ||
+        capi_router_route(router, CAPI_DELETE, "/:id", destroy_action, db)) {
+        capi_router_free(router);
+        return NULL;
+    }
+    return router;
 }
 int resource_@RESOURCE@_register(capi_app *app, sqlite3 *db) {
     int rc = sqlite3_exec(db, schema, NULL, NULL, NULL);
@@ -234,10 +233,9 @@ int resource_@RESOURCE@_register(capi_app *app, sqlite3 *db) {
     bool valid = rc == SQLITE_DONE;
     for (int i = 0; i <= FIELD_COUNT; ++i) valid = valid && found[i];
     if (!valid) { fputs("@RESOURCE@: schema mismatch or schema inspection failed\n", stderr); return -1; }
-    return capi_route(app, CAPI_GET, "/@RESOURCE@", index_action, db) ||
-        capi_route(app, CAPI_GET, "/@RESOURCE@/:id", show_action, db) ||
-        capi_route(app, CAPI_POST, "/@RESOURCE@", create_action, db) ||
-        capi_route(app, CAPI_PUT, "/@RESOURCE@/:id", update_action, db) ||
-        capi_route(app, CAPI_PATCH, "/@RESOURCE@/:id", update_action, db) ||
-        capi_route(app, CAPI_DELETE, "/@RESOURCE@/:id", destroy_action, db) ? -1 : 0;
+    capi_router *router = resource_@RESOURCE@_router(db);
+    if (!router) return -1;
+    int result = capi_include_router(app, "/@RESOURCE@", router);
+    capi_router_free(router);
+    return result ? -1 : 0;
 }

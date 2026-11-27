@@ -2,12 +2,20 @@
 #include "capi_workers.h"
 #include <errno.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
 
-static capi_server *server;
-static void stop(int n) { (void)n; capi_server_stop(server); }
+static _Atomic(capi_server *) active_server;
+static void stop(int n) { (void)n; capi_server_stop(atomic_load_explicit(&active_server, memory_order_acquire)); }
+static void install_signals(void (*handler)(int)) {
+    struct sigaction action = {0};
+    action.sa_handler = handler;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGINT, &action, NULL);
+    sigaction(SIGTERM, &action, NULL);
+}
 typedef struct { capi_str body; } job_data;
 
 static void work(capi_job *job, void *worker_state, void *data) {
@@ -48,13 +56,15 @@ int main(int argc, char **argv) {
     if (!app) { capi_workers_free(pool); return 1; }
     if (capi_route(app, CAPI_GET, "/health", health, NULL) ||
         capi_route(app, CAPI_POST, "/slow", slow_echo, pool)) goto fail;
-    server = capi_server_listen(app, (capi_server_options){.port = (uint16_t)port});
+    capi_server *server = capi_server_listen(app, (capi_server_options){.port = (uint16_t)port});
     if (!server) goto fail;
-    signal(SIGINT, stop); signal(SIGTERM, stop);
+    atomic_store_explicit(&active_server, server, memory_order_release);
+    install_signals(stop);
     printf("Background work · http://127.0.0.1:%u\nPOST /slow echoes after 200 ms; GET /health responds immediately.\n", (unsigned)capi_server_port(server));
     fflush(stdout);
     int rc = capi_server_run(server);
-    signal(SIGINT, SIG_DFL); signal(SIGTERM, SIG_DFL);
+    install_signals(SIG_DFL);
+    atomic_store_explicit(&active_server, NULL, memory_order_release);
     capi_server_free(server); capi_workers_free(pool); capi_app_free(app);
     return rc ? 1 : 0;
 fail:

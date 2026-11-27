@@ -1,7 +1,7 @@
 #ifndef CAPI_H
 #define CAPI_H
 
-/* capi 0.4.0 — C11, no dependencies in the core. All lengths are bytes. */
+/* capi 0.5.0 — C11, no dependencies in the core. All lengths are bytes. */
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -10,9 +10,10 @@
 extern "C" {
 #endif
 
-#define CAPI_VERSION "0.4.0"
+#define CAPI_VERSION "0.5.0"
 #define CAPI_MAX_HEADERS 64
 #define CAPI_MAX_PARAMS 16
+#define CAPI_STR(lit) ((capi_str){(lit), sizeof(lit) - 1})
 
 #if defined(__GNUC__) || defined(__clang__)
 #define CAPI_NODISCARD __attribute__((warn_unused_result))
@@ -145,6 +146,10 @@ typedef enum {
 CAPI_NODISCARD capi_input_result capi_query(capi_ctx *ctx, const char *name, capi_str *value);
 /* URL-encoded bodies only; charset parameters accepted. No multipart. */
 CAPI_NODISCARD capi_input_result capi_form(capi_ctx *ctx, const char *name, capi_str *value);
+/* Zero-initialized cursor for iterating all decoded query or form pairs. */
+typedef struct { size_t offset; } capi_cursor;
+CAPI_NODISCARD capi_input_result capi_query_next(capi_ctx *ctx, capi_cursor *cursor, capi_str *name, capi_str *value);
+CAPI_NODISCARD capi_input_result capi_form_next(capi_ctx *ctx, capi_cursor *cursor, capi_str *name, capi_str *value);
 /* Strict decimal integer, optional sign, no whitespace/hex/trailing bytes.
  * Inclusive bounds. Every non-FOUND result zeroes *value when non-NULL. */
 CAPI_NODISCARD capi_input_result capi_str_i64(capi_str input, int64_t minimum, int64_t maximum, int64_t *value);
@@ -152,13 +157,19 @@ CAPI_NODISCARD capi_input_result capi_param_i64(capi_ctx *ctx, const char *name,
 CAPI_NODISCARD capi_input_result capi_query_i64(capi_ctx *ctx, const char *name, int64_t minimum, int64_t maximum, int64_t *value);
 CAPI_NODISCARD capi_input_result capi_form_i64(capi_ctx *ctx, const char *name, int64_t minimum, int64_t maximum, int64_t *value);
 const char *capi_input_name(capi_input_result result);
+capi_str capi_str_from(const char *text);
 bool capi_str_eq(capi_str value, const char *text);
+bool capi_str_caseeq(capi_str value, const char *text);
+bool capi_utf8_valid(capi_str string);
 
 void capi_status(capi_ctx *ctx, int status);
 int capi_response_status(const capi_ctx *ctx);
-/* Copies both strings; replaces an existing header. CR/LF are rejected.
- * Framing headers (Content-Length, Connection, Transfer-Encoding) are owned by capi. */
+/* Copies both strings. set replaces existing headers case-insensitively;
+ * add appends an additional header (e.g. multiple Set-Cookie fields).
+ * CR/LF are rejected. Framing headers are owned by capi. */
 int capi_set_header(capi_ctx *ctx, const char *name, const char *value);
+int capi_add_header(capi_ctx *ctx, const char *name, const char *value);
+void capi_remove_header(capi_ctx *ctx, const char *name);
 int capi_write(capi_ctx *ctx, const void *bytes, size_t len);
 int capi_printf(capi_ctx *ctx, const char *format, ...) CAPI_PRINTF(2, 3);
 int capi_text(capi_ctx *ctx, int status, const char *text);
@@ -195,6 +206,7 @@ typedef struct {
  * Freeze app registration/configuration while a server uses it. */
 CAPI_NODISCARD capi_server *capi_server_listen(capi_app *app, capi_server_options options);
 uint16_t capi_server_port(const capi_server *server);
+const char *capi_server_error(const capi_server *server);
 CAPI_NODISCARD int capi_server_run(capi_server *server);
 /* Async-signal-safe and thread-safe while server is alive. May be called from
  * a handler. Stop cancels async requests; run still waits for their producers

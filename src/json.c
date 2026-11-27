@@ -18,8 +18,20 @@ static size_t utf8(const unsigned char *s, size_t len) {
     return value < minimum || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff) ? 0 : n;
 }
 
+bool capi_utf8_valid(capi_str s) {
+    if (s.len && !s.data) return false;
+    size_t at = 0;
+    while (at < s.len) {
+        size_t n = utf8((const unsigned char *)s.data + at, s.len - at);
+        if (!n) return false;
+        at += n;
+    }
+    return true;
+}
+
 int capi_json_string(capi_ctx *ctx, capi_str s) {
     static const char digits[] = "0123456789abcdef";
+    if (!ctx) return -1;
     if (s.len && !s.data) { cp_fail(ctx, CAPI_ERROR_ARGUMENT, "capi_json_string", 0); return -1; }
     if (capi_write(ctx, "\"", 1)) return -1;
     size_t start = 0, at = 0;

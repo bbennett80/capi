@@ -11,8 +11,10 @@ struct capi_workers {
     pthread_mutex_t mutex;
     pthread_cond_t wake;
     cw_thread *threads;
+    capi_job *jobs;
+    capi_job **free_jobs;
     capi_job **queue;
-    size_t nthreads, ready, head, tail, queued, running, outstanding;
+    size_t nthreads, ready, nfree, head, tail, queued, running, outstanding;
     bool stopping, init_failed, owner_released;
 };
 struct capi_job {
@@ -26,7 +28,7 @@ struct capi_job {
 static void destroy_pool(capi_workers *pool) {
     pthread_cond_destroy(&pool->wake);
     pthread_mutex_destroy(&pool->mutex);
-    free(pool->threads); free(pool->queue); free(pool);
+    free(pool->threads); free(pool->jobs); free(pool->free_jobs); free(pool->queue); free(pool);
 }
 
 bool capi_job_cancelled(const capi_job *job) {
@@ -38,10 +40,10 @@ static void complete(capi_ctx *ctx, void *data) {
     capi_workers *pool = job->pool;
     if (ctx) job->done(ctx, job->data);
     pthread_mutex_lock(&pool->mutex);
+    pool->free_jobs[pool->nfree++] = job;
     --pool->outstanding;
     bool release = pool->owner_released && !pool->outstanding;
     pthread_mutex_unlock(&pool->mutex);
-    free(job);
     if (release) destroy_pool(pool);
 }
 
@@ -83,14 +85,26 @@ capi_workers *capi_workers_new(capi_workers_options options) {
     if (!pool) return NULL;
     pool->options = options;
     pool->threads = calloc(options.threads, sizeof(*pool->threads));
+    pool->jobs = calloc(options.capacity, sizeof(*pool->jobs));
+    pool->free_jobs = calloc(options.capacity, sizeof(*pool->free_jobs));
     pool->queue = calloc(options.capacity, sizeof(*pool->queue));
-    if (!pool->threads || !pool->queue) {
-        free(pool->threads); free(pool->queue); free(pool); errno = ENOMEM; return NULL;
+    if (!pool->threads || !pool->jobs || !pool->free_jobs || !pool->queue) {
+        free(pool->threads); free(pool->jobs); free(pool->free_jobs); free(pool->queue); free(pool);
+        errno = ENOMEM; return NULL;
     }
+    for (size_t i = 0; i < options.capacity; ++i) pool->free_jobs[i] = &pool->jobs[i];
+    pool->nfree = options.capacity;
     int rc = pthread_mutex_init(&pool->mutex, NULL);
-    if (rc) { free(pool->threads); free(pool->queue); free(pool); errno = rc; return NULL; }
+    if (rc) {
+        free(pool->threads); free(pool->jobs); free(pool->free_jobs); free(pool->queue); free(pool);
+        errno = rc; return NULL;
+    }
     rc = pthread_cond_init(&pool->wake, NULL);
-    if (rc) { pthread_mutex_destroy(&pool->mutex); free(pool->threads); free(pool->queue); free(pool); errno = rc; return NULL; }
+    if (rc) {
+        pthread_mutex_destroy(&pool->mutex);
+        free(pool->threads); free(pool->jobs); free(pool->free_jobs); free(pool->queue); free(pool);
+        errno = rc; return NULL;
+    }
     for (size_t i = 0; i < options.threads; ++i) {
         pool->threads[i].pool = pool;
         rc = pthread_create(&pool->threads[i].thread, NULL, worker_main, &pool->threads[i]);
@@ -125,15 +139,28 @@ capi_work_result capi_work_submit(capi_ctx *ctx, capi_workers *pool,
     if (!capi_async_available(ctx)) return CAPI_WORK_UNAVAILABLE;
     pthread_mutex_lock(&pool->mutex);
     if (pool->stopping) { pthread_mutex_unlock(&pool->mutex); return CAPI_WORK_UNAVAILABLE; }
-    if (pool->outstanding == pool->options.capacity) { pthread_mutex_unlock(&pool->mutex); return CAPI_WORK_FULL; }
-    capi_job *job = malloc(sizeof(*job));
-    if (!job) { pthread_mutex_unlock(&pool->mutex); capi_fail_with(ctx, CAPI_ERROR_OUT_OF_MEMORY, "capi_work_submit"); return CAPI_WORK_ERROR; }
+    if (!pool->nfree) { pthread_mutex_unlock(&pool->mutex); return CAPI_WORK_FULL; }
+    capi_job *job = pool->free_jobs[--pool->nfree];
+    ++pool->outstanding;
+    pthread_mutex_unlock(&pool->mutex);
+    /* Call capi_async_begin outside pool->mutex so error callbacks cannot deadlock. */
     capi_async *pending = capi_async_begin(ctx);
-    if (!pending) { free(job); pthread_mutex_unlock(&pool->mutex); return errno == EAGAIN ? CAPI_WORK_UNAVAILABLE : CAPI_WORK_ERROR; }
+    if (!pending) {
+        int saved = errno;
+        pthread_mutex_lock(&pool->mutex);
+        pool->free_jobs[pool->nfree++] = job;
+        --pool->outstanding;
+        bool release = pool->owner_released && !pool->outstanding;
+        pthread_mutex_unlock(&pool->mutex);
+        if (release) destroy_pool(pool);
+        errno = saved;
+        return saved == EAGAIN ? CAPI_WORK_UNAVAILABLE : CAPI_WORK_ERROR;
+    }
     *job = (capi_job){pool, pending, work, done, data};
+    pthread_mutex_lock(&pool->mutex);
     pool->queue[pool->tail] = job;
     pool->tail = (pool->tail + 1) % pool->options.capacity;
-    ++pool->queued; ++pool->outstanding;
+    ++pool->queued;
     pthread_cond_signal(&pool->wake);
     pthread_mutex_unlock(&pool->mutex);
     return CAPI_WORK_OK;

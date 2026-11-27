@@ -1,11 +1,20 @@
+#define _POSIX_C_SOURCE 200809L
 #include "users.h"
 #include <errno.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 
-static capi_server *server;
-static void stop(int n) { (void)n; capi_server_stop(server); }
+static _Atomic(capi_server *) active_server;
+static void stop(int n) { (void)n; capi_server_stop(atomic_load_explicit(&active_server, memory_order_acquire)); }
+static void install_signals(void (*handler)(int)) {
+    struct sigaction action = {0};
+    action.sa_handler = handler;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGINT, &action, NULL);
+    sigaction(SIGTERM, &action, NULL);
+}
 static void health(capi_ctx *ctx) { capi_text(ctx, 200, "healthy\n"); }
 int main(int argc, char **argv) {
     if (argc > 2) { fputs("usage: capi_routers [port]\n", stderr); return 1; }
@@ -27,12 +36,14 @@ int main(int argc, char **argv) {
     }
     capi_router_free(users); users = NULL;
     capi_router_free(api); api = NULL;
-    server = capi_server_listen(app, (capi_server_options){.port = (uint16_t)port});
+    capi_server *server = capi_server_listen(app, (capi_server_options){.port = (uint16_t)port});
     if (!server) { fprintf(stderr, "%s\n", capi_app_error(app)); goto fail; }
-    signal(SIGINT, stop); signal(SIGTERM, stop);
+    atomic_store_explicit(&active_server, server, memory_order_release);
+    install_signals(stop);
     printf("Router example: http://127.0.0.1:%u\n", (unsigned)capi_server_port(server)); fflush(stdout);
     int rc = capi_server_run(server);
-    signal(SIGINT, SIG_DFL); signal(SIGTERM, SIG_DFL);
+    install_signals(SIG_DFL);
+    atomic_store_explicit(&active_server, NULL, memory_order_release);
     capi_server_free(server); capi_app_free(app); return rc ? 1 : 0;
 fail:
     capi_router_free(users); capi_router_free(api); capi_app_free(app); return 1;

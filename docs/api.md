@@ -29,15 +29,21 @@ see the [worker ownership rules](workers.md#ownership-and-execution-order).
 
 `capi_str` is `{ const char *data; size_t len; }`. Views need not be NUL-terminated
 and may contain NUL bytes. Do not pass a view to `strlen` or `%s`. Use
-`capi_str_eq(view, "literal")` for comparisons. For textual output use
-`%.*s` with an appropriate `int` length; use `capi_write` for arbitrary bytes.
+`CAPI_STR("literal")`, `capi_str_from(cstr)`, `capi_str_eq(view, "literal")`,
+`capi_str_caseeq(view, "literal")`, and `capi_utf8_valid(view)` for common
+string operations. For textual output use `%.*s` with an appropriate `int`
+length; use `capi_write` for arbitrary bytes.
 
-Freeze app configuration while it is in use. Separate servers may share an
+App configuration is frozen while any `capi_server` is attached to it; mutation
+calls (`capi_route`, `capi_use`, `capi_app_limits`, `capi_include_router`)
+return `-1` until all attached servers are freed. Separate servers may share an
 immutable app on separate threads, provided handlers and registration data are
-thread-safe. Each server is operated by one thread; never free a server
-concurrently with its event loop. `capi_server_stop` is thread-safe and can
-wake the loop from a signal handler. Signal installation and the lifetime of
-the server pointer remain the application's responsibility.
+thread-safe. Each server is operated by one thread and keeps its own runtime
+error buffer (`capi_server_error`); never free a server concurrently with its
+event loop. `capi_server_stop` is thread-safe and can wake the loop from a
+signal handler (use `sigaction` and an `_Atomic(capi_server *)`, as shown in the
+examples). Signal installation and the lifetime of the server pointer remain the
+application's responsibility.
 
 ## App and routes
 
@@ -151,7 +157,9 @@ there is no automatic UTF-8 validation until `capi_json_string` is used.
 case-insensitive `application/x-www-form-urlencoded` Content-Type. Parameters
 such as `; charset=UTF-8` are accepted; absent/other content types return `CAPI_INPUT_CONTENT_TYPE`.
 It has the same found/absent/malformed return convention and first-value
-behavior as query lookup. Multipart forms are not implemented.
+behavior as query lookup. Multipart forms are not implemented. For multi-value
+keys or strict field inspection, iterate all decoded pairs with a
+zero-initialized `capi_cursor` using `capi_query_next` or `capi_form_next`.
 
 | Result | Meaning |
 | --- | --- |
@@ -202,12 +210,14 @@ capi_json_string(ctx, user_supplied_name);
 capi_write(ctx, "}", 1);
 ```
 
-`capi_set_header` copies name and value, replaces existing names case-insensitively,
-and rejects control-character injection. It supports up to 64 distinct fields.
-`Content-Length`, `Transfer-Encoding`, `Connection`, `Trailer`, and `Upgrade`
-are reserved. Repeated response fields such as multiple `Set-Cookie` headers
-are not supported in this release. `capi_redirect` accepts 300–399 excluding 304,
-sets `Location`, and clears the body.
+`capi_set_header` copies name and value, replaces existing matching fields
+case-insensitively, and rejects control-character injection. `capi_add_header`
+appends an additional header without replacing existing fields of the same name
+(for example, multiple `Set-Cookie` headers). `capi_remove_header` deletes all
+headers matching a name case-insensitively. Up to 64 response header fields are
+supported. `Content-Length`, `Transfer-Encoding`, `Connection`, `Trailer`, and
+`Upgrade` are reserved. `capi_redirect` accepts 300–399 excluding 304, sets
+`Location`, and clears the body.
 
 Writer/header/encoding errors mark the request as failed. Even if a handler
 ignores a return value, finalization substitutes a clean 500 and closes the

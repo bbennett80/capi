@@ -11,35 +11,27 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
-
-#if defined(__linux__) && !defined(CAPI_FORCE_POLL)
-#include <sys/epoll.h>
-#define CP_EPOLL 1
-#elif (defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)) && !defined(CAPI_FORCE_POLL)
-#include <sys/event.h>
-#define CP_KQUEUE 1
-#else
-#define CP_POLL 1
-#endif
 
 #define CP_LISTENER UINT64_MAX
 #define CP_WAKE (UINT64_MAX - 1)
 #define CP_BATCH 128
 #define CP_BUDGET (64 * 1024)
+#define CP_SHRINK_THRESHOLD (64 * 1024)
 
 typedef struct cp_connection {
     int fd;
     uint32_t generation;
-    bool writing, closing, peer_eof;
-    cp_buf input, body, wire;
-    size_t sent, consumed;
+    uint32_t active_pos;
+    bool writing, closing, armed_write;
+    cp_buf input, body, head;
+    size_t body_len, sent, consumed, scan_offset;
     uint64_t activity, started;
     capi_ctx *ctx;
     capi_outcome failure;
 } cp_connection;
-typedef struct { uint64_t key; bool read, write, error; } cp_event;
 
 struct capi_async {
     capi_server *server;
@@ -56,20 +48,21 @@ struct capi_async {
 struct capi_server {
     capi_app *app;
     capi_server_options options;
-    int listener, wake[2], reactor;
+    int listener, wake[2];
+    cp_reactor reactor;
     uint16_t port;
     atomic_bool stop;
     _Atomic(capi_async *) completed;
     atomic_uint posting;
     capi_async *ready;
     size_t in_flight;
-    bool running;
+    bool running, registered_on_app;
     cp_connection *connections;
-    size_t active, cursor;
-#ifdef CP_POLL
-    struct pollfd *pollfds;
-    uint64_t *pollkeys;
-#endif
+    uint32_t *active_slots;
+    uint32_t *free_slots;
+    size_t active, nfree;
+    cp_poll_entry *poll_entries;
+    char error[160];
 };
 
 _Static_assert(ATOMIC_BOOL_LOCK_FREE == 2, "capi requires signal-safe lock-free atomic bool");
@@ -122,16 +115,6 @@ uint64_t cp_now_ms(void) {
     return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
 }
 
-const char *capi_server_backend(void) {
-#ifdef CP_EPOLL
-    return "epoll";
-#elif defined(CP_KQUEUE)
-    return "kqueue";
-#else
-    return "poll";
-#endif
-}
-
 static int fd_prepare(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return -1;
@@ -139,91 +122,16 @@ static int fd_prepare(int fd) {
     return flags < 0 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0 ? -1 : 0;
 }
 
-static uint64_t key_for(capi_server *s, cp_connection *c) {
+static uint64_t key_for(const capi_server *s, const cp_connection *c) {
     return ((uint64_t)c->generation << 32) | (uint32_t)(c - s->connections);
-}
-
-static int watch(capi_server *s, int fd, uint64_t key, bool writing, bool add) {
-#ifdef CP_EPOLL
-    struct epoll_event event = {0};
-    event.events = (uint32_t)(writing ? EPOLLOUT : EPOLLIN);
-    event.data.u64 = key;
-    return epoll_ctl(s->reactor, add ? EPOLL_CTL_ADD : EPOLL_CTL_MOD, fd, &event);
-#elif defined(CP_KQUEUE)
-    struct kevent changes[2];
-    (void)add;
-    EV_SET(&changes[0], (uintptr_t)fd, EVFILT_READ, EV_ADD | (writing ? EV_DISABLE : EV_ENABLE), 0, 0, (void *)(uintptr_t)key);
-    EV_SET(&changes[1], (uintptr_t)fd, EVFILT_WRITE, EV_ADD | (writing ? EV_ENABLE : EV_DISABLE), 0, 0, (void *)(uintptr_t)key);
-    return kevent(s->reactor, changes, 2, NULL, 0, NULL);
-#else
-    (void)s; (void)fd; (void)key; (void)writing; (void)add;
-    return 0;
-#endif
-}
-
-static void unwatch(capi_server *s, int fd) {
-#ifdef CP_EPOLL
-    (void)epoll_ctl(s->reactor, EPOLL_CTL_DEL, fd, NULL);
-#elif defined(CP_KQUEUE)
-    struct kevent change;
-    EV_SET(&change, (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-    (void)kevent(s->reactor, &change, 1, NULL, 0, NULL);
-    EV_SET(&change, (uintptr_t)fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
-    (void)kevent(s->reactor, &change, 1, NULL, 0, NULL);
-#else
-    (void)s; (void)fd;
-#endif
-}
-
-static int wait_events(capi_server *s, cp_event *events, int timeout) {
-#ifdef CP_EPOLL
-    struct epoll_event ready[CP_BATCH];
-    int count = epoll_wait(s->reactor, ready, CP_BATCH, timeout);
-    for (int i = 0; i < count; ++i) {
-        events[i] = (cp_event){ready[i].data.u64,
-            (ready[i].events & (EPOLLIN | EPOLLHUP)) != 0,
-            (ready[i].events & EPOLLOUT) != 0, (ready[i].events & EPOLLERR) != 0};
-    }
-    return count;
-#elif defined(CP_KQUEUE)
-    struct kevent ready[CP_BATCH];
-    struct timespec duration = {timeout / 1000, (timeout % 1000) * 1000000L};
-    int count = kevent(s->reactor, NULL, 0, ready, CP_BATCH, &duration);
-    for (int i = 0; i < count; ++i)
-        events[i] = (cp_event){(uint64_t)(uintptr_t)ready[i].udata,
-            ready[i].filter == EVFILT_READ, ready[i].filter == EVFILT_WRITE,
-            (ready[i].flags & EV_ERROR) != 0};
-    return count;
-#else
-    size_t n = 0;
-    if (s->listener >= 0) {
-        s->pollfds[n] = (struct pollfd){s->listener, POLLIN, 0}; s->pollkeys[n++] = CP_LISTENER;
-    }
-    s->pollfds[n] = (struct pollfd){s->wake[0], POLLIN, 0}; s->pollkeys[n++] = CP_WAKE;
-    for (size_t i = 0; i < s->options.max_connections; ++i) {
-        cp_connection *c = &s->connections[i];
-        if (c->fd < 0 || (c->ctx && c->ctx->async)) continue;
-        s->pollfds[n] = (struct pollfd){c->fd, (short)(c->writing ? POLLOUT : POLLIN), 0};
-        s->pollkeys[n++] = key_for(s, c);
-    }
-    int result = poll(s->pollfds, (nfds_t)n, timeout);
-    if (result <= 0) return result;
-    int count = 0;
-    for (size_t i = 0; i < n && count < CP_BATCH; ++i) {
-        short re = s->pollfds[i].revents;
-        if (!re) continue;
-        events[count++] = (cp_event){s->pollkeys[i], (re & (POLLIN | POLLHUP)) != 0,
-            (re & POLLOUT) != 0, (re & (POLLERR | POLLNVAL)) != 0};
-    }
-    return count;
-#endif
 }
 
 static void connection_close(capi_server *s, cp_connection *c, capi_outcome outcome) {
     if (c->fd < 0) return;
-    unwatch(s, c->fd);
+    cp_reactor_unwatch(&s->reactor, c->fd);
     close(c->fd);
     c->fd = -1;
+    size_t wire_len = c->head.len + c->body_len;
     if (c->ctx && c->ctx->async) {
         capi_async *pending = c->ctx->async;
         atomic_store_explicit(&pending->cancelled, true, memory_order_release);
@@ -232,22 +140,37 @@ static void connection_close(capi_server *s, cp_connection *c, capi_outcome outc
         pending->body = c->body;
         pending->ctx->output = &pending->body;
         c->input = (cp_buf){0}; c->body = (cp_buf){0};
-        cp_request_observe(pending->ctx, outcome, c->sent, c->wire.len);
+        cp_request_observe(pending->ctx, outcome, c->sent, wire_len);
     } else if (c->ctx) {
         cp_request_dispose(c->ctx);
-        cp_request_observe(c->ctx, outcome, c->sent, c->wire.len);
+        cp_request_observe(c->ctx, outcome, c->sent, wire_len);
         free(c->ctx);
     }
     c->ctx = NULL;
-    free(c->input.data); free(c->body.data); free(c->wire.data);
-    c->input = (cp_buf){0}; c->body = (cp_buf){0}; c->wire = (cp_buf){0};
-    --s->active;
+    free(c->input.data); free(c->body.data); free(c->head.data);
+    c->input = (cp_buf){0}; c->body = (cp_buf){0}; c->head = (cp_buf){0};
+    c->body_len = 0; c->armed_write = false;
+    uint32_t slot = (uint32_t)(c - s->connections);
+    uint32_t pos = c->active_pos;
+    uint32_t last = s->active_slots[--s->active];
+    if (pos < s->active) {
+        s->active_slots[pos] = last;
+        s->connections[last].active_pos = pos;
+    }
+    s->free_slots[s->nfree++] = slot;
 }
 
 static int server_error(capi_server *s, const char *operation) {
-    snprintf(s->app->error, sizeof(s->app->error), "%s: %s", operation, strerror(errno));
+    char message[128];
+    if (strerror_r(errno, message, sizeof(message)) != 0) snprintf(message, sizeof(message), "error %d", errno);
+    snprintf(s->error, sizeof(s->error), "%s: %s", operation, message);
+    /* Only mirror setup errors onto app when no live server is sharing it. */
+    if (!s->registered_on_app && !cp_app_frozen(s->app))
+        snprintf(s->app->error, sizeof(s->app->error), "%s", s->error);
     return -1;
 }
+
+const char *capi_server_error(const capi_server *s) { return s ? s->error : "null server"; }
 
 capi_server *capi_server_listen(capi_app *app, capi_server_options options) {
     if (!app) { errno = EINVAL; return NULL; }
@@ -257,7 +180,8 @@ capi_server *capi_server_listen(capi_app *app, capi_server_options options) {
     if (!options.shutdown_timeout_ms) options.shutdown_timeout_ms = 5000;
     if (!options.async_timeout_ms) options.async_timeout_ms = 30000;
     if (options.max_connections > 65536) {
-        snprintf(app->error, sizeof(app->error), "max_connections exceeds 65536"); errno = EINVAL; return NULL;
+        if (!cp_app_frozen(app)) snprintf(app->error, sizeof(app->error), "max_connections exceeds 65536");
+        errno = EINVAL; return NULL;
     }
     capi_server *s = calloc(1, sizeof(*s));
     if (!s) return NULL;
@@ -265,51 +189,61 @@ capi_server *capi_server_listen(capi_app *app, capi_server_options options) {
     atomic_init(&s->stop, false);
     atomic_init(&s->completed, NULL);
     atomic_init(&s->posting, 0);
-    s->listener = s->reactor = s->wake[0] = s->wake[1] = -1;
+    s->listener = s->wake[0] = s->wake[1] = -1;
+    s->reactor.fd = -1;
     s->connections = calloc(options.max_connections, sizeof(*s->connections));
-    if (!s->connections) goto fail;
-    for (size_t i = 0; i < options.max_connections; ++i) s->connections[i].fd = -1;
-#ifdef CP_EPOLL
-    s->reactor = epoll_create1(EPOLL_CLOEXEC);
-    if (s->reactor < 0) goto fail;
-#elif defined(CP_KQUEUE)
-    s->reactor = kqueue();
-    if (s->reactor < 0 || fcntl(s->reactor, F_SETFD, FD_CLOEXEC) < 0) goto fail;
-#else
-    s->pollfds = calloc(options.max_connections + 2, sizeof(*s->pollfds));
-    s->pollkeys = calloc(options.max_connections + 2, sizeof(*s->pollkeys));
-    if (!s->pollfds || !s->pollkeys) goto fail;
-#endif
+    s->active_slots = calloc(options.max_connections, sizeof(*s->active_slots));
+    s->free_slots = calloc(options.max_connections, sizeof(*s->free_slots));
+    if (!s->connections || !s->active_slots || !s->free_slots) goto fail;
+    for (size_t i = 0; i < options.max_connections; ++i) {
+        s->connections[i].fd = -1;
+        s->free_slots[i] = (uint32_t)(options.max_connections - 1 - i);
+    }
+    s->nfree = options.max_connections;
+    if (cp_reactor_open(&s->reactor, options.max_connections)) goto fail;
+    if (cp_reactor_uses_poll()) {
+        s->poll_entries = calloc(options.max_connections + 2, sizeof(*s->poll_entries));
+        if (!s->poll_entries) goto fail;
+    }
     if (pipe(s->wake) || fd_prepare(s->wake[0]) || fd_prepare(s->wake[1])) goto fail;
-    if (watch(s, s->wake[0], CP_WAKE, false, true)) goto fail;
+    if (cp_reactor_watch_readonly(&s->reactor, s->wake[0], CP_WAKE)) goto fail;
     struct addrinfo hints = {0}, *addresses = NULL;
     char service[6];
     snprintf(service, sizeof(service), "%u", (unsigned)options.port);
     hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM; hints.ai_flags = AI_NUMERICSERV;
     int gai = getaddrinfo(options.host ? options.host : "127.0.0.1", service, &hints, &addresses);
     if (gai) {
-        snprintf(app->error, sizeof(app->error), "resolve bind address: %s", gai_strerror(gai));
-        capi_server_free(s); return NULL;
+        if (!cp_app_frozen(app)) snprintf(app->error, sizeof(app->error), "resolve bind address: %s", gai_strerror(gai));
+        capi_server_free(s); errno = EINVAL; return NULL;
     }
+    int last_errno = EADDRNOTAVAIL;
     for (struct addrinfo *a = addresses; a; a = a->ai_next) {
         int fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol), one = 1;
-        if (fd < 0) continue;
+        if (fd < 0) { last_errno = errno; continue; }
         (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-        if (fd_prepare(fd) || bind(fd, a->ai_addr, a->ai_addrlen) || listen(fd, 1024)) { close(fd); continue; }
+        if (fd_prepare(fd) || bind(fd, a->ai_addr, a->ai_addrlen) || listen(fd, 1024)) {
+            last_errno = errno; close(fd); continue;
+        }
         s->listener = fd; break;
     }
     freeaddrinfo(addresses);
-    if (s->listener < 0) goto fail;
+    if (s->listener < 0) { errno = last_errno; goto fail; }
     struct sockaddr_storage address;
     socklen_t length = sizeof(address);
     if (getsockname(s->listener, (struct sockaddr *)&address, &length)) goto fail;
     s->port = address.ss_family == AF_INET ? ntohs(((struct sockaddr_in *)&address)->sin_port) :
         ntohs(((struct sockaddr_in6 *)&address)->sin6_port);
-    if (watch(s, s->listener, CP_LISTENER, false, true)) goto fail;
+    if (cp_reactor_watch_readonly(&s->reactor, s->listener, CP_LISTENER)) goto fail;
+    atomic_fetch_add_explicit(&app->active_servers, 1, memory_order_acq_rel);
+    s->registered_on_app = true;
     return s;
 fail:
-    server_error(s, "listen");
-    capi_server_free(s);
+    {
+        int saved = errno;
+        server_error(s, "listen");
+        capi_server_free(s);
+        errno = saved;
+    }
     return NULL;
 }
 
@@ -326,15 +260,19 @@ void capi_server_stop(capi_server *s) {
 
 void capi_server_free(capi_server *s) {
     if (!s) return;
-    if (s->connections) for (size_t i = 0; i < s->options.max_connections; ++i) connection_close(s, &s->connections[i], CAPI_OUTCOME_SHUTDOWN);
+    if (s->connections && s->active_slots) {
+        while (s->active) connection_close(s, &s->connections[s->active_slots[s->active - 1]], CAPI_OUTCOME_SHUTDOWN);
+    }
+    if (s->registered_on_app && s->app)
+        atomic_fetch_sub_explicit(&s->app->active_servers, 1, memory_order_acq_rel);
     if (s->listener >= 0) close(s->listener);
     if (s->wake[0] >= 0) close(s->wake[0]);
     if (s->wake[1] >= 0) close(s->wake[1]);
-    if (s->reactor >= 0) close(s->reactor);
+    cp_reactor_close(&s->reactor);
     free(s->connections);
-#ifdef CP_POLL
-    free(s->pollfds); free(s->pollkeys);
-#endif
+    free(s->active_slots);
+    free(s->free_slots);
+    free(s->poll_entries);
     free(s);
 }
 
@@ -345,56 +283,182 @@ static void accept_connections(capi_server *s) {
             if (errno == EINTR) { --accepted; continue; }
             return;
         }
-        if (s->active == s->options.max_connections || fd_prepare(fd)) { close(fd); continue; }
+        if (!s->nfree || fd_prepare(fd)) { close(fd); continue; }
         int one = 1;
         (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 #ifdef SO_NOSIGPIPE
         (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
-        while (s->connections[s->cursor].fd >= 0) s->cursor = (s->cursor + 1) % s->options.max_connections;
-        cp_connection *c = &s->connections[s->cursor];
+        uint32_t slot = s->free_slots[--s->nfree];
+        cp_connection *c = &s->connections[slot];
         c->fd = fd;
         if (++c->generation == 0) ++c->generation;
-        c->writing = c->closing = c->peer_eof = false;
-        c->sent = c->consumed = 0; c->started = 0; c->activity = cp_now_ms();
+        c->active_pos = (uint32_t)s->active;
+        s->active_slots[s->active++] = slot;
+        c->writing = c->closing = c->armed_write = false;
+        c->body_len = c->sent = c->consumed = c->scan_offset = 0;
+        c->started = 0; c->activity = cp_now_ms();
         c->failure = CAPI_OUTCOME_ERROR;
-        ++s->active;
-        s->cursor = (s->cursor + 1) % s->options.max_connections;
-        if (watch(s, fd, key_for(s, c), false, true)) connection_close(s, c, CAPI_OUTCOME_ERROR);
+        if (cp_reactor_watch(&s->reactor, fd, key_for(s, c), false, true))
+            connection_close(s, c, CAPI_OUTCOME_ERROR);
     }
 }
 
-/* A connection only reads OR writes: bounded buffering and natural backpressure.
- * Pipelined bytes already read are dispatched after the previous response drains. */
 static void request_memory_failure(capi_server *s, cp_connection *c, const char *operation) {
     if (c->ctx && c->ctx->active && !c->ctx->observed) {
         cp_fail(c->ctx, CAPI_ERROR_OUT_OF_MEMORY, operation, ENOMEM);
     } else {
-        /* Report even when allocation of the persistent context/input failed.
-         * Observers borrow this stack snapshot; no allocation is needed. */
+        /* Report even when allocation of the persistent context/input failed. */
         capi_ctx snapshot = {.app = s->app, .active = true, .started_ms = c->started};
         cp_fail(&snapshot, CAPI_ERROR_OUT_OF_MEMORY, operation, ENOMEM);
         cp_request_observe(&snapshot, CAPI_OUTCOME_ERROR, 0, 0);
     }
     c->failure = CAPI_OUTCOME_ERROR;
 }
-static int process_input(capi_server *s, cp_connection *c) {
+
+static int io_failure(cp_connection *c, const char *operation, int error) {
+    c->failure = error == ECONNRESET || error == EPIPE ? CAPI_OUTCOME_CLIENT_CLOSED : CAPI_OUTCOME_ERROR;
+    if (c->failure == CAPI_OUTCOME_ERROR && c->ctx && c->ctx->active && !c->ctx->observed)
+        cp_fail(c->ctx, CAPI_ERROR_IO, operation, error);
+    return -1;
+}
+
+/* Returns 0 incomplete, 1 async started, 2 response ready to write, -1 fatal. */
+static int prepare_request(capi_server *s, cp_connection *c) {
     if (!c->input.len) return 0;
     c->failure = CAPI_OUTCOME_ERROR;
     if (!c->ctx) {
         c->ctx = calloc(1, sizeof(*c->ctx));
         if (!c->ctx) { request_memory_failure(s, c, "request_context"); return -1; }
     }
-    int result = cp_request_begin(c->ctx, s->app, c->input.data, c->input.len, &c->body, &c->consumed, s, c, c->started);
-    if (result == 1) {
-        if (c->ctx->async) { unwatch(s, c->fd); return 1; }
-        if (cp_request_finish(c->ctx, &c->wire, &c->closing) < 0) return -1;
-        c->writing = true; c->sent = 0;
-        if (watch(s, c->fd, key_for(s, c), true, false)) {
-            cp_fail(c->ctx, CAPI_ERROR_IO, "reactor_watch", errno); return -1;
+    int result = cp_request_begin(c->ctx, s->app, c->input.data, c->input.len, &c->body,
+                                  &c->consumed, &c->scan_offset, s, c, c->started);
+    if (result != 1) return result;
+    if (c->ctx->async) {
+        cp_reactor_unwatch(&s->reactor, c->fd);
+        c->armed_write = false;
+        return 1;
+    }
+    if (cp_request_finish_parts(c->ctx, &c->head, &c->body_len, &c->closing) < 0) return -1;
+    c->writing = true; c->sent = 0;
+    return 2;
+}
+
+static ssize_t send_parts(cp_connection *c, size_t budget) {
+    struct iovec iov[2];
+    int niov = 0;
+    if (c->sent < c->head.len) {
+        size_t head_rem = c->head.len - c->sent;
+        size_t take = head_rem < budget ? head_rem : budget;
+        iov[niov++] = (struct iovec){.iov_base = c->head.data + c->sent, .iov_len = take};
+        budget -= take;
+        if (budget && c->body_len) {
+            size_t btake = c->body_len < budget ? c->body_len : budget;
+            iov[niov++] = (struct iovec){.iov_base = c->body.data, .iov_len = btake};
+        }
+    } else {
+        size_t body_off = c->sent - c->head.len;
+        size_t body_rem = c->body_len - body_off;
+        size_t take = body_rem < budget ? body_rem : budget;
+        iov[niov++] = (struct iovec){.iov_base = c->body.data + body_off, .iov_len = take};
+    }
+#ifdef MSG_NOSIGNAL
+    struct msghdr msg = {0};
+    msg.msg_iov = iov;
+#ifdef __linux__
+    msg.msg_iovlen = (size_t)niov;
+#else
+    msg.msg_iovlen = niov;
+#endif
+    return sendmsg(c->fd, &msg, MSG_NOSIGNAL);
+#else
+    return writev(c->fd, iov, niov);
+#endif
+}
+
+/* Iteratively drains pending response and any pipelined requests within budget. */
+static int drive_write(capi_server *s, cp_connection *c, size_t *budget) {
+    while (*budget && c->writing) {
+        ssize_t n = send_parts(c, *budget);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : io_failure(c, "send", errno);
+        }
+        if (!n) return io_failure(c, "send", EIO);
+        c->activity = cp_now_ms();
+        c->sent += (size_t)n;
+        *budget -= (size_t)n;
+        size_t total = c->head.len + c->body_len;
+        if (c->sent != total) continue;
+        cp_request_observe(c->ctx, CAPI_OUTCOME_SENT, c->sent, total);
+        if (c->closing || s->stop) { c->failure = CAPI_OUTCOME_SENT; return -1; }
+        size_t remaining = c->input.len - c->consumed;
+        if (remaining) memmove(c->input.data, c->input.data + c->consumed, remaining);
+        c->input.len = remaining;
+        c->head.len = c->body.len = c->body_len = 0;
+        c->sent = c->consumed = c->scan_offset = 0;
+        c->failure = CAPI_OUTCOME_ERROR;
+        c->writing = false;
+        c->started = remaining ? c->activity : 0;
+        if (!remaining) {
+            cp_buf_shrink(&c->input, CP_SHRINK_THRESHOLD);
+            cp_buf_shrink(&c->body, CP_SHRINK_THRESHOLD);
+            cp_buf_shrink(&c->head, 16384);
+            break;
+        }
+        int next = prepare_request(s, c);
+        if (next < 0) return -1;
+        if (next != 2) break;
+    }
+    return 0;
+}
+
+static int sync_watch(capi_server *s, cp_connection *c, bool add) {
+    if (c->ctx && c->ctx->async) return 0;
+    if (!add && c->writing == c->armed_write) return 0;
+    if (cp_reactor_watch(&s->reactor, c->fd, key_for(s, c), c->writing, add))
+        return io_failure(c, "reactor_watch", errno);
+    c->armed_write = c->writing;
+    return 0;
+}
+
+static int read_connection(capi_server *s, cp_connection *c) {
+    size_t budget = CP_BUDGET;
+    size_t limit = s->app->limits.max_header_bytes + s->app->limits.max_body_bytes;
+    while (budget) {
+        char bytes[8192];
+        size_t amount = limit - c->input.len;
+        if (amount > sizeof(bytes)) amount = sizeof(bytes);
+        if (amount > budget) amount = budget;
+        if (!amount) return -1;
+        ssize_t n = recv(c->fd, bytes, amount, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : io_failure(c, "recv", errno);
+        }
+        if (!n) { c->failure = CAPI_OUTCOME_CLIENT_CLOSED; return -1; }
+        c->activity = cp_now_ms();
+        if (!c->started) c->started = c->activity;
+        if (cp_buf_append(&c->input, bytes, (size_t)n, limit) != CP_BUF_OK) {
+            request_memory_failure(s, c, "receive_buffer"); return -1;
+        }
+        budget -= (size_t)n;
+        int prepared = prepare_request(s, c);
+        if (prepared < 0) return -1;
+        if (prepared == 1) return 0;
+        if (prepared == 2) {
+            size_t write_budget = CP_BUDGET;
+            if (drive_write(s, c, &write_budget) < 0) return -1;
+            return sync_watch(s, c, false);
         }
     }
-    return result;
+    return 0;
+}
+
+static int write_connection(capi_server *s, cp_connection *c) {
+    size_t budget = CP_BUDGET;
+    if (drive_write(s, c, &budget) < 0) return -1;
+    return sync_watch(s, c, false);
 }
 
 static void drain_completions(capi_server *s) {
@@ -421,13 +485,13 @@ static void drain_completions(capi_server *s) {
             if (pending->done) pending->done(ctx, pending->data);
             ctx->data = NULL;
             ctx->async = NULL;
-            if (cp_request_finish(ctx, &c->wire, &c->closing) < 0) connection_close(s, c, CAPI_OUTCOME_ERROR);
-            else {
+            if (cp_request_finish_parts(ctx, &c->head, &c->body_len, &c->closing) < 0) {
+                connection_close(s, c, CAPI_OUTCOME_ERROR);
+            } else {
                 c->writing = true; c->sent = 0; c->activity = cp_now_ms();
-                if (watch(s, c->fd, key_for(s, c), true, true)) {
-                    cp_fail(ctx, CAPI_ERROR_IO, "reactor_watch", errno);
-                    connection_close(s, c, CAPI_OUTCOME_ERROR);
-                }
+                size_t budget = CP_BUDGET;
+                if (drive_write(s, c, &budget) < 0 || sync_watch(s, c, true) < 0)
+                    connection_close(s, c, c->failure);
             }
         }
         --s->in_flight;
@@ -435,69 +499,17 @@ static void drain_completions(capi_server *s) {
     }
 }
 
-static int io_failure(cp_connection *c, const char *operation, int error) {
-    c->failure = error == ECONNRESET || error == EPIPE ? CAPI_OUTCOME_CLIENT_CLOSED : CAPI_OUTCOME_ERROR;
-    if (c->failure == CAPI_OUTCOME_ERROR && c->ctx && c->ctx->active && !c->ctx->observed)
-        cp_fail(c->ctx, CAPI_ERROR_IO, operation, error);
-    return -1;
-}
-
-static int read_connection(capi_server *s, cp_connection *c) {
-    size_t budget = CP_BUDGET;
-    size_t limit = s->app->limits.max_header_bytes + s->app->limits.max_body_bytes;
-    while (budget) {
-        char bytes[8192];
-        size_t amount = limit - c->input.len;
-        if (amount > sizeof(bytes)) amount = sizeof(bytes);
-        if (amount > budget) amount = budget;
-        if (!amount) return -1;
-        ssize_t n = recv(c->fd, bytes, amount, 0);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : io_failure(c, "recv", errno);
-        }
-        if (!n) { c->peer_eof = true; c->failure = CAPI_OUTCOME_CLIENT_CLOSED; return -1; }
-        c->activity = cp_now_ms();
-        if (!c->started) c->started = c->activity;
-        if (cp_buf_append(&c->input, bytes, (size_t)n, limit)) {
-            request_memory_failure(s, c, "receive_buffer"); return -1;
-        }
-        budget -= (size_t)n;
-        int result = process_input(s, c);
-        if (result) return result < 0 ? -1 : 0;
+static size_t build_poll_entries(capi_server *s) {
+    if (!s->poll_entries) return 0;
+    size_t n = 0;
+    if (s->listener >= 0) s->poll_entries[n++] = (cp_poll_entry){s->listener, CP_LISTENER, false};
+    s->poll_entries[n++] = (cp_poll_entry){s->wake[0], CP_WAKE, false};
+    for (size_t i = 0; i < s->active; ++i) {
+        cp_connection *c = &s->connections[s->active_slots[i]];
+        if (c->fd < 0 || (c->ctx && c->ctx->async)) continue;
+        s->poll_entries[n++] = (cp_poll_entry){c->fd, key_for(s, c), c->writing};
     }
-    return 0;
-}
-
-static int write_connection(capi_server *s, cp_connection *c) {
-    size_t budget = CP_BUDGET;
-    while (budget && c->writing) {
-        size_t amount = c->wire.len - c->sent;
-        if (amount > budget) amount = budget;
-#ifdef MSG_NOSIGNAL
-        ssize_t n = send(c->fd, c->wire.data + c->sent, amount, MSG_NOSIGNAL);
-#else
-        ssize_t n = send(c->fd, c->wire.data + c->sent, amount, 0);
-#endif
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : io_failure(c, "send", errno);
-        }
-        if (!n) return io_failure(c, "send", EIO);
-        c->activity = cp_now_ms(); c->sent += (size_t)n; budget -= (size_t)n;
-        if (c->sent != c->wire.len) continue;
-        cp_request_observe(c->ctx, CAPI_OUTCOME_SENT, c->sent, c->wire.len);
-        if (c->closing || s->stop) { c->failure = CAPI_OUTCOME_SENT; return -1; }
-        size_t remaining = c->input.len - c->consumed;
-        if (remaining) memmove(c->input.data, c->input.data + c->consumed, remaining);
-        c->input.len = remaining; c->wire.len = c->body.len = 0;
-        c->sent = c->consumed = 0; c->failure = CAPI_OUTCOME_ERROR;
-        c->writing = false; c->started = remaining ? c->activity : 0;
-        int result = process_input(s, c);
-        if (result < 0) return -1;
-        if (!result && watch(s, c->fd, key_for(s, c), false, false)) return io_failure(c, "reactor_watch", errno);
-    }
-    return 0;
+    return n;
 }
 
 int capi_server_run(capi_server *s) {
@@ -511,12 +523,16 @@ int capi_server_run(capi_server *s) {
         uint64_t now = cp_now_ms();
         if (s->stop && !stopping) {
             stopping = now;
-            unwatch(s, s->listener); close(s->listener); s->listener = -1;
-            for (size_t i = 0; i < s->options.max_connections; ++i)
-                if (s->connections[i].fd >= 0 && !s->connections[i].writing) connection_close(s, &s->connections[i], CAPI_OUTCOME_SHUTDOWN);
+            cp_reactor_unwatch_readonly(&s->reactor, s->listener);
+            close(s->listener); s->listener = -1;
+            for (size_t i = s->active; i-- > 0;) {
+                cp_connection *c = &s->connections[s->active_slots[i]];
+                if (!c->writing) connection_close(s, c, CAPI_OUTCOME_SHUTDOWN);
+            }
         }
-        if (stopping && now - stopping >= s->options.shutdown_timeout_ms)
-            for (size_t i = 0; i < s->options.max_connections; ++i) connection_close(s, &s->connections[i], CAPI_OUTCOME_SHUTDOWN);
+        if (stopping && s->active && now - stopping >= s->options.shutdown_timeout_ms) {
+            while (s->active) connection_close(s, &s->connections[s->active_slots[s->active - 1]], CAPI_OUTCOME_SHUTDOWN);
+        }
         drain_completions(s);
         if (stopping && !s->active && !s->in_flight && !atomic_load_explicit(&s->posting, memory_order_acquire)) break;
         cp_event events[CP_BATCH];
@@ -525,15 +541,18 @@ int capi_server_run(capi_server *s) {
             struct pollfd wake = {s->wake[0], POLLIN, 0};
             (void)poll(&wake, 1, s->ready ? 0 : 50);
             count = 1; events[0] = (cp_event){CP_WAKE, true, false, false};
-        } else count = wait_events(s, events, s->ready ? 0 : 50);
+        } else {
+            size_t npoll = build_poll_entries(s);
+            count = cp_reactor_wait(&s->reactor, events, CP_BATCH, s->ready ? 0 : 50, s->poll_entries, npoll);
+        }
         if (count < 0) {
             if (errno == EINTR) continue;
             int error = errno;
             result = server_error(s, "event wait"); reactor_failed = true;
             capi_server_stop(s);
-            for (size_t i = 0; i < s->options.max_connections; ++i) {
-                cp_connection *c = &s->connections[i];
-                if (c->fd >= 0 && c->ctx && !c->ctx->observed) cp_fail(c->ctx, CAPI_ERROR_IO, "event_wait", error);
+            while (s->active) {
+                cp_connection *c = &s->connections[s->active_slots[s->active - 1]];
+                if (c->ctx && !c->ctx->observed) cp_fail(c->ctx, CAPI_ERROR_IO, "event_wait", error);
                 connection_close(s, c, CAPI_OUTCOME_ERROR);
             }
             continue;
@@ -560,18 +579,18 @@ int capi_server_run(capi_server *s) {
         now = cp_now_ms();
         if (now < next_sweep) continue;
         next_sweep = now + 50;
-        for (size_t i = 0; i < s->options.max_connections; ++i) {
-            cp_connection *c = &s->connections[i];
-            if (c->fd < 0) continue;
+        for (size_t i = s->active; i-- > 0;) {
+            cp_connection *c = &s->connections[s->active_slots[i]];
             if (c->ctx && c->ctx->async) {
                 if (now - c->ctx->async->started >= s->options.async_timeout_ms) connection_close(s, c, CAPI_OUTCOME_TIMEOUT);
                 continue;
             }
             if (now - c->activity >= s->options.idle_timeout_ms ||
-                (!c->writing && c->started && now - c->started >= s->options.request_timeout_ms)) connection_close(s, c, CAPI_OUTCOME_TIMEOUT);
+                (!c->writing && c->started && now - c->started >= s->options.request_timeout_ms))
+                connection_close(s, c, CAPI_OUTCOME_TIMEOUT);
         }
     }
-    for (size_t i = 0; i < s->options.max_connections; ++i) connection_close(s, &s->connections[i], CAPI_OUTCOME_SHUTDOWN);
+    while (s->active) connection_close(s, &s->connections[s->active_slots[s->active - 1]], CAPI_OUTCOME_SHUTDOWN);
     s->running = false;
     return result;
 }

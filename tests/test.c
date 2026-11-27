@@ -302,7 +302,63 @@ static void lifecycle_and_forms(void) {
     body_is(&r, "bad form"); capi_result_free(&r); capi_app_free(app);
 }
 
+static void multi_headers(capi_ctx *ctx) {
+    CHECK(capi_add_header(ctx, "Set-Cookie", "a=1; Path=/") == 0);
+    CHECK(capi_add_header(ctx, "Set-Cookie", "b=2; HttpOnly") == 0);
+    CHECK(capi_add_header(ctx, "X-Temp", "one") == 0);
+    CHECK(capi_add_header(ctx, "x-temp", "two") == 0);
+    capi_remove_header(ctx, "X-TEMP");
+    CHECK(capi_add_header(ctx, "X-Replace", "first") == 0);
+    CHECK(capi_add_header(ctx, "X-Replace", "second") == 0);
+    CHECK(capi_set_header(ctx, "x-replace", "only") == 0);
+    capi_text(ctx, 200, "cookies");
+}
+static void iterate_pairs(capi_ctx *ctx) {
+    capi_cursor cur = {0};
+    capi_str k, v;
+    capi_input_result rc;
+    bool use_form = capi_str_eq(capi_request_method(ctx), "POST");
+    capi_text(ctx, 200, "");
+    while ((rc = use_form ? capi_form_next(ctx, &cur, &k, &v) : capi_query_next(ctx, &cur, &k, &v)) == CAPI_INPUT_FOUND) {
+        capi_printf(ctx, "%.*s=%.*s;", (int)k.len, k.data, (int)v.len, v.data);
+    }
+    if (rc != CAPI_INPUT_MISSING) capi_text(ctx, rc == CAPI_INPUT_CONTENT_TYPE ? 415 : 400, capi_input_name(rc));
+}
+static void v05_helpers(void) {
+    CHECK(capi_str_eq(CAPI_STR("hello"), "hello"));
+    CHECK(capi_str_eq(capi_str_from("world"), "world"));
+    CHECK(capi_str_from(NULL).data == NULL && capi_str_from(NULL).len == 0);
+    CHECK(capi_str_caseeq(CAPI_STR("Content-Type"), "content-type"));
+    CHECK(!capi_str_caseeq(CAPI_STR("abc"), "abcd"));
+    CHECK(capi_utf8_valid(CAPI_STR("hello \xe2\x9c\x93 \xf0\x9f\x8c\xb1")));
+    CHECK(capi_utf8_valid((capi_str){NULL, 0}));
+    CHECK(!capi_utf8_valid((capi_str){NULL, 1}));
+    CHECK(!capi_utf8_valid(CAPI_STR("\xc0\xaf")));
+    CHECK(!capi_utf8_valid(CAPI_STR("\xed\xa0\x80")));
+    CHECK(!capi_utf8_valid(CAPI_STR("\xff")));
+    capi_app *app = capi_app_new(); CHECK(app);
+    CHECK(capi_route(app, CAPI_GET, "/cookies", multi_headers, NULL) == 0);
+    CHECK(capi_route(app, CAPI_GET, "/pairs", iterate_pairs, NULL) == 0);
+    CHECK(capi_route(app, CAPI_POST, "/pairs", iterate_pairs, NULL) == 0);
+    capi_result r = send_request(app, "GET /cookies HTTP/1.1\r\nHost: x\r\n\r\n", 200);
+    CHECK(contains(&r, "Set-Cookie: a=1; Path=/\r\n"));
+    CHECK(contains(&r, "Set-Cookie: b=2; HttpOnly\r\n"));
+    CHECK(!contains(&r, "X-Temp"));
+    CHECK(contains(&r, "x-replace: only\r\n"));
+    CHECK(!contains(&r, "first") && !contains(&r, "second"));
+    body_is(&r, "cookies"); capi_result_free(&r);
+    r = send_request(app, "GET /pairs?tag=a&tag=b+c&empty=&flag HTTP/1.1\r\nHost: x\r\n\r\n", 200);
+    body_is(&r, "tag=a;tag=b c;empty=;flag=;"); capi_result_free(&r);
+    r = send_request(app, "GET /pairs?tag=%zz HTTP/1.1\r\nHost: x\r\n\r\n", 400);
+    body_is(&r, "encoding"); capi_result_free(&r);
+    r = send_request(app, "POST /pairs HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 13\r\n\r\na=1&a=2&b=x+y", 200);
+    body_is(&r, "a=1;a=2;b=x y;"); capi_result_free(&r);
+    r = send_request(app, "POST /pairs HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\nContent-Length: 3\r\n\r\na=1", 415);
+    body_is(&r, "content_type"); capi_result_free(&r);
+    capi_app_free(app);
+}
+
 int main(void) {
-    routing(); middleware(); parser(); responses(); lifecycle_and_forms();
+    routing(); middleware(); parser(); responses(); lifecycle_and_forms(); v05_helpers();
     printf("core: %u checks passed\n", checks); return 0;
 }

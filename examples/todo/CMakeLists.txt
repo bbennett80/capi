@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.16)
 project(my_capi_app LANGUAGES C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
-find_package(capi 0.4 CONFIG REQUIRED COMPONENTS sqlite templates)
+find_package(capi 0.5 CONFIG REQUIRED COMPONENTS sqlite templates)
 
 # Only this small registry is generated during configuration. Controllers stay
 # ordinary editable source files; the CLI never rewrites them or this file.

@@ -1,19 +1,13 @@
 #define _POSIX_C_SOURCE 200809L
 #include "capi_workers.h"
 #include "capi_async.h"
-#include <arpa/inet.h>
-#include <errno.h>
+#include "net_support.h"
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
-#include <sys/socket.h>
-#include <sys/time.h>
 #include <sys/wait.h>
-#include <time.h>
-#include <unistd.h>
 
 static atomic_uint checks;
 static pid_t child;
@@ -33,10 +27,7 @@ typedef struct { fixture *f; capi_str body; uint64_t checksum, request_id; bool 
 typedef struct { task *job; capi_ctx *ctx; } cleanup_data;
 typedef struct { unsigned initialized, accepted, started, finished, done, cleaned; size_t outstanding, queued, running; } snapshot;
 
-static void pause_ms(long ms) {
-    struct timespec delay = {ms / 1000, ms % 1000 * 1000000};
-    while (nanosleep(&delay, &delay) && errno == EINTR) {}
-}
+static void pause_ms(long ms) { net_pause_ms(ms); }
 static uint64_t checksum(capi_str body) {
     uint64_t value = UINT64_C(14695981039346656037);
     for (size_t i = 0; i < body.len; ++i) value = (value ^ (unsigned char)body.data[i]) * UINT64_C(1099511628211);
@@ -220,22 +211,8 @@ static uint16_t start_server(bool stress) {
     close(startup[1]); uint16_t port;
     CHECK(read(startup[0], &port, sizeof(port)) == (ssize_t)sizeof(port)); close(startup[0]); return port;
 }
-static int connect_to(uint16_t port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0); CHECK(fd >= 0);
-    struct timeval timeout = {10, 0};
-    CHECK(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
-    CHECK(setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0);
-    struct sockaddr_in address = {0}; address.sin_family = AF_INET; address.sin_port = htons(port);
-    CHECK(inet_pton(AF_INET, "127.0.0.1", &address.sin_addr) == 1);
-    CHECK(connect(fd, (struct sockaddr *)&address, sizeof(address)) == 0); return fd;
-}
-static void send_bytes(int fd, const char *bytes, size_t len) {
-    while (len) {
-        ssize_t n = send(fd, bytes, len, 0);
-        if (n < 0 && errno == EINTR) continue;
-        CHECK(n > 0); bytes += n; len -= (size_t)n;
-    }
-}
+static int connect_to(uint16_t port) { int fd = net_connect_v4(port, 10); CHECK(fd >= 0); return fd; }
+static void send_bytes(int fd, const char *bytes, size_t len) { CHECK(net_send_all(fd, bytes, len) == 0); }
 static void receive_response(int fd, int status, char *body, size_t capacity, size_t *length) {
     char headers[2048]; size_t used = 0;
     while (used < 4 || memcmp(headers + used - 4, "\r\n\r\n", 4)) {

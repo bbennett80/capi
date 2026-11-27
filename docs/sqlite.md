@@ -22,7 +22,7 @@ Default builds do not search for or link SQLite. Vendored applications link
 `capi::sqlite`; installed applications request the component:
 
 ```cmake
-find_package(capi 0.4 CONFIG REQUIRED COMPONENTS sqlite)
+find_package(capi 0.5 CONFIG REQUIRED COMPONENTS sqlite)
 target_link_libraries(app PRIVATE capi::sqlite)
 ```
 
@@ -83,11 +83,19 @@ Lengths are explicit, embedded NUL bytes are preserved, and values over
 `INT_MAX` return `SQLITE_TOOBIG`. Never build SQL by concatenating user input.
 
 Native column views change when the cursor advances or resets. Use
-`capi_sqlite_copy_text(ctx, stmt, column, &value)` when building template models
-or retaining a value across rows. It copies into the request arena, preserves
-lengths, and returns `{NULL, 0}` for SQL NULL. Columns are 0-based; the statement
-must currently be on a row. Native integer, floating-point, and blob column
-access remain available through SQLite itself.
+`capi_sqlite_copy_text(ctx, stmt, column, &value)` or
+`capi_sqlite_copy_blob(ctx, stmt, column, &value)` when building template models
+or retaining a value across rows. Both copy into the request arena, preserve
+lengths, and return `{NULL, 0}` for SQL NULL. Columns are 0-based; the statement
+must currently be on a row. Native integer and floating-point column access
+remain available through SQLite itself. Note that if `capi_alloc` hits
+`max_arena_bytes`, these helpers return `SQLITE_NOMEM` while recording
+`CAPI_ERROR_MEMORY_LIMIT` on the request context.
+
+For hot read/write endpoints that prepare statements once at startup per
+connection, use `capi_sqlite_use(ctx, stmt)` to register request-scoped
+`sqlite3_reset` and `sqlite3_clear_bindings` cleanup without finalizing the
+statement.
 
 ## Transactions
 

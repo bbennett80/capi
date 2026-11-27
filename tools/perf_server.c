@@ -4,15 +4,23 @@
 #include "capi_sqlite.h"
 #include "capi_template.h"
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static capi_server *server;
+static _Atomic(capi_server *) active_server;
 static sqlite3 *db;
 static capi_template *view;
 static char bulk[16384];
-static void stop(int sig) { (void)sig; capi_server_stop(server); }
+static void stop(int sig) { (void)sig; capi_server_stop(atomic_load_explicit(&active_server, memory_order_acquire)); }
+static void install_signals(void (*handler)(int)) {
+    struct sigaction action = {0};
+    action.sa_handler = handler;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGINT, &action, NULL);
+    sigaction(SIGTERM, &action, NULL);
+}
 static void text(capi_ctx *ctx) { capi_text(ctx, 200, "Hello from capi!\n"); }
 static void json(capi_ctx *ctx) {
     capi_json(ctx, 200, "{\"framework\":\"capi\",\"version\":\"" CAPI_VERSION "\",\"ready\":true,\"language\":\"C11\"}");
@@ -83,12 +91,14 @@ int main(void) {
         capi_route(app, CAPI_GET, "/users/:id", routed, NULL) ||
         capi_route(app, CAPI_GET, "/template", templates, NULL) ||
         capi_route(app, CAPI_GET, "/sqlite", database, NULL)) return 1;
-    server = capi_server_listen(app, (capi_server_options){.port = 0});
+    capi_server *server = capi_server_listen(app, (capi_server_options){.port = 0});
     if (!server) return 1;
-    signal(SIGINT, stop); signal(SIGTERM, stop);
+    atomic_store_explicit(&active_server, server, memory_order_release);
+    install_signals(stop);
     printf("%u %s %s\n", (unsigned)capi_server_port(server), capi_server_backend(), sqlite3_libversion()); fflush(stdout);
     int result = capi_server_run(server);
-    signal(SIGINT, SIG_DFL); signal(SIGTERM, SIG_DFL);
+    install_signals(SIG_DFL);
+    atomic_store_explicit(&active_server, NULL, memory_order_release);
     capi_server_free(server); capi_app_free(app);
     sqlite3_close(db); capi_template_free(view);
     return result ? 1 : 0;

@@ -48,7 +48,13 @@ done
     printf 'Latency: end-to-end from first send attempt through complete response\n'
     printf 'Order: native then poll; rounds forward, reverse, forward\n'
     printf '\nBenchmark source SHA-256:\n'
-    shasum -a 256 tools/bench.c tools/perf_server.c tools/measure.sh
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum tools/bench.c tools/perf_server.c tools/measure.sh
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 tools/bench.c tools/perf_server.c tools/measure.sh
+    else
+        printf 'unavailable\n'
+    fi
 } > "$destination/environment.txt"
 csv="$destination/results.csv.tmp"
 printf 'backend,workload,repeat,connections,requests,seconds,rps,p50_ms,p95_ms,p99_ms,wire_bytes\n' > "$csv"

@@ -19,7 +19,7 @@ static capi_result form(capi_app *app, const char *method, const char *path, con
 }
 static void redirects(capi_result *r, const char *location) {
     char header[128]; snprintf(header, sizeof(header), "Location: %s\r\n", location);
-    CHECK(strstr(r->data, header)); body_equals(r, ""); capi_result_free(r);
+    CHECK(response_contains(r, header)); body_equals(r, ""); capi_result_free(r);
 }
 static capi_app *setup(sqlite3 *db, todo_web **web) {
     char error[256];
@@ -37,51 +37,52 @@ int main(void) {
     capi_app *app = setup(db, &web);
     const char *origin = "http://127.0.0.1:8080";
     capi_result r = get(app, "/", 200);
-    CHECK(strstr(r.data, "Content-Type: text/html; charset=utf-8"));
-    CHECK(strstr(r.data, "Content-Security-Policy: default-src 'none'; style-src 'self'"));
-    CHECK(strstr(response_body(&r), "A little space to begin."));
-    CHECK(strstr(response_body(&r), "action=\"/ui/todos\""));
-    CHECK(strstr(response_body(&r), "href=\"/style.css\""));
-    CHECK(!strstr(response_body(&r), "<script")); capi_result_free(&r);
-    r = get(app, "/style.css", 200); CHECK(strstr(r.data, "Content-Type: text/css; charset=utf-8"));
-    CHECK(strstr(response_body(&r), "--green: #315c44")); capi_result_free(&r);
+    CHECK(response_contains(&r, "Content-Type: text/html; charset=utf-8"));
+    CHECK(response_contains(&r, "Content-Security-Policy: default-src 'none'; style-src 'self'"));
+    CHECK(body_contains(&r, "A little space to begin."));
+    CHECK(body_contains(&r, "action=\"/ui/todos\""));
+    CHECK(body_contains(&r, "href=\"/style.css\""));
+    CHECK(!body_contains(&r, "<script")); capi_result_free(&r);
+    r = get(app, "/style.css", 200); CHECK(response_contains(&r, "Content-Type: text/css; charset=utf-8"));
+    CHECK(body_contains(&r, "--green: #315c44")); capi_result_free(&r);
     r = get(app, "/style.css/anything", 404); capi_result_free(&r);
     r = form(app, "POST", "/ui/todos", "title=Blocked&completed=false", NULL, 403); capi_result_free(&r);
     r = form(app, "POST", "/ui/todos", "title=Blocked&completed=false", "https://example.invalid", 403); capi_result_free(&r);
     r = form(app, "POST", "/ui/todos", "title=%3Cscript%3E%22x%22%3C%2Fscript%3E&completed=false", origin, 303); redirects(&r, "/");
     r = get(app, "/", 200);
-    CHECK(strstr(response_body(&r), "&lt;script&gt;&quot;x&quot;&lt;/script&gt;"));
-    CHECK(!strstr(response_body(&r), "<script>"));
-    CHECK(strstr(response_body(&r), "action=\"/ui/todos/1/update\"")); capi_result_free(&r);
+    CHECK(body_contains(&r, "&lt;script&gt;&quot;x&quot;&lt;/script&gt;"));
+    CHECK(!body_contains(&r, "<script>"));
+    CHECK(body_contains(&r, "action=\"/ui/todos/1/update\"")); capi_result_free(&r);
     r = form(app, "POST", "/ui/todos/1/update", "completed=true&filter=active", origin, 303); redirects(&r, "/?filter=active");
-    r = get(app, "/?filter=active", 200); CHECK(strstr(response_body(&r), "All caught up.")); capi_result_free(&r);
-    r = get(app, "/?filter=completed", 200); CHECK(strstr(response_body(&r), "&lt;script&gt;")); CHECK(strstr(response_body(&r), "is-complete")); capi_result_free(&r);
+    r = get(app, "/?filter=active", 200); CHECK(body_contains(&r, "All caught up.")); capi_result_free(&r);
+    r = get(app, "/?filter=completed", 200); CHECK(body_contains(&r, "&lt;script&gt;")); CHECK(body_contains(&r, "is-complete")); capi_result_free(&r);
     r = form(app, "POST", "/ui/todos/1/update", "title=Read+a+book&filter=completed", origin, 303); redirects(&r, "/?filter=completed");
     r = get(app, "/todos/1", 200); body_equals(&r, "{\"id\":1,\"title\":\"Read a book\",\"completed\":true}"); capi_result_free(&r);
     r = form(app, "POST", "/ui/todos/1/update", "completed=false", origin, 303); redirects(&r, "/");
-    r = get(app, "/?filter=completed", 200); CHECK(strstr(response_body(&r), "A fresh start.")); capi_result_free(&r);
+    r = get(app, "/?filter=completed", 200); CHECK(body_contains(&r, "A fresh start.")); capi_result_free(&r);
     r = form(app, "POST", "/ui/todos", "title=&completed=false", origin, 422);
-    CHECK(strstr(r.data, "Content-Type: text/html")); CHECK(strstr(response_body(&r), "role=\"alert\""));
-    CHECK(strstr(response_body(&r), "Read a book")); capi_result_free(&r);
-    r = form(app, "POST", "/ui/todos", "title=%FF&completed=false", origin, 422); CHECK(!strchr(response_body(&r), (char)0xff)); capi_result_free(&r);
-    r = form(app, "POST", "/ui/todos/99/delete", "filter=all", origin, 404); CHECK(strstr(response_body(&r), "no longer exists")); capi_result_free(&r);
+    CHECK(response_contains(&r, "Content-Type: text/html")); CHECK(body_contains(&r, "role=\"alert\""));
+    CHECK(body_contains(&r, "Read a book")); capi_result_free(&r);
+    r = form(app, "POST", "/ui/todos", "title=%FF&completed=false", origin, 422);
+    capi_str bv = response_body_view(&r); CHECK(!memchr(bv.data, 0xff, bv.len)); capi_result_free(&r);
+    r = form(app, "POST", "/ui/todos/99/delete", "filter=all", origin, 404); CHECK(body_contains(&r, "no longer exists")); capi_result_free(&r);
     r = form(app, "POST", "/ui/todos/1/update", "title=Read+a+book&filter=%2F%2Fevil.example", origin, 303); redirects(&r, "/");
     /* JSON routes remain usable, with partial PATCH and full PUT semantics. */
     r = form(app, "POST", "/todos", "title=API+task&completed=false", NULL, 201);
-    CHECK(strstr(r.data, "Content-Type: application/json")); CHECK(strstr(response_body(&r), "API task")); capi_result_free(&r);
-    r = form(app, "PATCH", "/todos/2", "completed=true", NULL, 200); CHECK(strstr(response_body(&r), "\"completed\":true")); capi_result_free(&r);
+    CHECK(response_contains(&r, "Content-Type: application/json")); CHECK(body_contains(&r, "API task")); capi_result_free(&r);
+    r = form(app, "PATCH", "/todos/2", "completed=true", NULL, 200); CHECK(body_contains(&r, "\"completed\":true")); capi_result_free(&r);
     r = form(app, "PUT", "/todos/2", "completed=false", NULL, 422); capi_result_free(&r);
     r = form(app, "POST", "/ui/todos/2/delete", "filter=completed", origin, 303); redirects(&r, "/?filter=completed");
     r = get(app, "/todos/2", 404); capi_result_free(&r);
     CHECK(sqlite3_get_autocommit(db)); CHECK(sqlite3_next_stmt(db, NULL) == NULL);
     capi_app_free(app); todo_web_free(web); CHECK(sqlite3_close(db) == SQLITE_OK);
     CHECK(capi_sqlite_open(path, &db) == SQLITE_OK); app = setup(db, &web);
-    r = get(app, "/", 200); CHECK(strstr(response_body(&r), "Read a book")); capi_result_free(&r);
+    r = get(app, "/", 200); CHECK(body_contains(&r, "Read a book")); capi_result_free(&r);
     r = form(app, "POST", "/ui/todos/1/delete", "filter=all", origin, 303); redirects(&r, "/");
-    r = get(app, "/", 200); CHECK(strstr(response_body(&r), "A little space to begin.")); capi_result_free(&r);
+    r = get(app, "/", 200); CHECK(body_contains(&r, "A little space to begin.")); capi_result_free(&r);
     CHECK(sqlite3_exec(db, "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<101)"
         " INSERT INTO todos(title,completed) SELECT 'Many tasks',0 FROM n", NULL, NULL, NULL) == SQLITE_OK);
-    r = get(app, "/", 200); CHECK(strstr(response_body(&r), "Showing the newest 100 tasks")); capi_result_free(&r);
+    r = get(app, "/", 200); CHECK(body_contains(&r, "Showing the newest 100 tasks")); capi_result_free(&r);
     capi_app_free(app); todo_web_free(web); CHECK(sqlite3_close(db) == SQLITE_OK); unlink(path);
     printf("todo web: %u checks passed\n", checks); return 0;
 }

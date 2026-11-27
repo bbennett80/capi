@@ -1,9 +1,11 @@
+#define _POSIX_C_SOURCE 200809L
 #include "capi_template.h"
 #include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #define CT_SOURCE_LIMIT (1024 * 1024)
 #define CT_OP_LIMIT 65536
@@ -14,8 +16,20 @@ typedef enum { CT_LITERAL, CT_ESCAPED, CT_RAW, CT_SECTION, CT_INVERTED, CT_END, 
 typedef struct { ct_kind kind; size_t offset, len, jump; } ct_op;
 struct capi_template { char *source; ct_op *ops; size_t count, capacity; };
 
-static void error_at(capi_template_error *error, size_t offset, const char *message) {
-    if (error) { error->offset = offset; snprintf(error->message, sizeof(error->message), "%s", message); }
+static void error_at(capi_template_error *error, const char *source, size_t len, size_t offset, const char *message) {
+    if (!error) return;
+    size_t line = 1, column = 1;
+    if (source) {
+        size_t limit = offset < len ? offset : len;
+        for (size_t i = 0; i < limit; ++i) {
+            if (source[i] == '\n') { ++line; column = 1; }
+            else ++column;
+        }
+    }
+    error->offset = offset;
+    error->line = line;
+    error->column = column;
+    snprintf(error->message, sizeof(error->message), "%s", message);
 }
 static bool whitespace(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
 static bool name_valid(const char *name, size_t len) {
@@ -48,14 +62,14 @@ void capi_template_free(capi_template *view) {
 
 capi_template *capi_template_compile(const char *source, size_t len, capi_template_error *error) {
     if (error) *error = (capi_template_error){0};
-    if ((!source && len) || len > CT_SOURCE_LIMIT) { error_at(error, 0, "invalid source or source exceeds 1 MiB"); return NULL; }
+    if ((!source && len) || len > CT_SOURCE_LIMIT) { error_at(error, NULL, 0, 0, "invalid source or source exceeds 1 MiB"); return NULL; }
     capi_template *view = calloc(1, sizeof(*view));
-    if (!view) { error_at(error, 0, "out of memory"); return NULL; }
+    if (!view) { error_at(error, source, len, 0, "out of memory"); return NULL; }
     view->source = malloc(len + 1);
-    if (!view->source) { error_at(error, 0, "out of memory"); capi_template_free(view); return NULL; }
+    if (!view->source) { error_at(error, source, len, 0, "out of memory"); capi_template_free(view); return NULL; }
     if (len) memcpy(view->source, source, len);
     view->source[len] = 0;
-    size_t stack[CT_DEPTH_LIMIT], depth = 0, at = 0;
+    size_t stack[CT_DEPTH_LIMIT], stack_open[CT_DEPTH_LIMIT], depth = 0, at = 0;
     while (at < len) {
         size_t open = at;
         while (open + 1 < len && !(source[open] == '{' && source[open + 1] == '{')) ++open;
@@ -65,11 +79,11 @@ capi_template *capi_template_compile(const char *source, size_t len, capi_templa
         bool triple = open + 2 < len && source[open + 2] == '{';
         size_t width = triple ? 3 : 2, begin = open + width, end = begin;
         while (end + width <= len && memcmp(source + end, triple ? "}}}" : "}}", width)) ++end;
-        if (end + width > len) { error_at(error, open, "unclosed tag"); goto fail; }
+        if (end + width > len) { error_at(error, source, len, open, "unclosed tag"); goto fail; }
         at = end + width;
         while (begin < end && whitespace(source[begin])) ++begin;
         while (end > begin && whitespace(source[end - 1])) --end;
-        if (begin == end) { error_at(error, open, "empty tag"); goto fail; }
+        if (begin == end) { error_at(error, source, len, open, "empty tag"); goto fail; }
         ct_kind kind = triple ? CT_RAW : CT_ESCAPED;
         if (!triple) {
             char prefix = source[begin];
@@ -83,44 +97,70 @@ capi_template *capi_template_compile(const char *source, size_t len, capi_templa
                 while (begin < end && whitespace(source[begin])) ++begin;
             }
         }
-        if (!name_valid(source + begin, end - begin)) { error_at(error, open, "invalid tag name"); goto fail; }
+        if (!name_valid(source + begin, end - begin)) { error_at(error, source, len, open, "invalid tag name"); goto fail; }
         ct_op op = {kind, begin, end - begin, 0};
         if (kind == CT_SECTION || kind == CT_INVERTED) {
-            if (depth == CT_DEPTH_LIMIT) { error_at(error, open, "section nesting exceeds 64"); goto fail; }
-            stack[depth++] = view->count;
+            if (depth == CT_DEPTH_LIMIT) { error_at(error, source, len, open, "section nesting exceeds 64"); goto fail; }
+            stack[depth] = view->count;
+            stack_open[depth++] = open;
         } else if (kind == CT_END) {
-            if (!depth) { error_at(error, open, "closing tag without a section"); goto fail; }
+            if (!depth) { error_at(error, source, len, open, "closing tag without a section"); goto fail; }
             size_t index = stack[--depth];
             ct_op *start = &view->ops[index];
             if (start->len != op.len || memcmp(source + start->offset, source + op.offset, op.len)) {
-                error_at(error, open, "closing tag does not match its section"); goto fail;
+                error_at(error, source, len, open, "closing tag does not match its section"); goto fail;
             }
             start->jump = view->count;
             op.jump = index;
         }
         if (add_op(view, op)) goto memory;
     }
-    if (depth) { error_at(error, view->ops[stack[depth - 1]].offset, "unclosed section"); goto fail; }
+    if (depth) { error_at(error, source, len, stack_open[depth - 1], "unclosed section"); goto fail; }
     return view;
 memory:
-    error_at(error, at, "out of memory or template exceeds 65536 operations");
+    error_at(error, source, len, at, "out of memory or template exceeds 65536 operations");
 fail:
     capi_template_free(view); return NULL;
 }
 
 capi_template *capi_template_load(const char *path, capi_template_error *error) {
     if (error) *error = (capi_template_error){0};
-    if (!path) { error_at(error, 0, "null template path"); return NULL; }
+    if (!path) { error_at(error, NULL, 0, 0, "null template path"); return NULL; }
     FILE *file = fopen(path, "rb");
-    if (!file) { error_at(error, 0, strerror(errno)); return NULL; }
-    /* One bounded read also works for nonseekable sources; load only at startup. */
-    char *source = malloc(CT_SOURCE_LIMIT + 1);
-    if (!source) { fclose(file); error_at(error, 0, "out of memory"); return NULL; }
-    size_t len = fread(source, 1, CT_SOURCE_LIMIT + 1, file);
-    bool failed = ferror(file) != 0;
+    if (!file) {
+        char message[128];
+        if (strerror_r(errno, message, sizeof(message)) != 0) snprintf(message, sizeof(message), "error %d", errno);
+        error_at(error, NULL, 0, 0, message);
+        return NULL;
+    }
+    /* Size allocation from fstat for regular files; grow lazily for pipes/streams. */
+    struct stat st;
+    size_t cap = 4096;
+    if (fstat(fileno(file), &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0) {
+        size_t sz = (size_t)st.st_size;
+        cap = sz > CT_SOURCE_LIMIT ? CT_SOURCE_LIMIT + 1 : sz + 1;
+    }
+    char *source = malloc(cap);
+    if (!source) { fclose(file); error_at(error, NULL, 0, 0, "out of memory"); return NULL; }
+    size_t len = 0;
+    bool failed = false, nomem = false;
+    for (;;) {
+        if (len == cap) {
+            if (cap > CT_SOURCE_LIMIT) break;
+            size_t next = cap * 2;
+            if (next > CT_SOURCE_LIMIT + 1) next = CT_SOURCE_LIMIT + 1;
+            char *grown = realloc(source, next);
+            if (!grown) { nomem = true; break; }
+            source = grown; cap = next;
+        }
+        size_t n = fread(source + len, 1, cap - len, file);
+        len += n;
+        if (n == 0) { failed = ferror(file) != 0; break; }
+    }
     if (fclose(file)) failed = true;
     capi_template *view = NULL;
-    if (failed) error_at(error, 0, "could not read template");
+    if (nomem) error_at(error, NULL, 0, 0, "out of memory");
+    else if (failed) error_at(error, NULL, 0, 0, "could not read template");
     else view = capi_template_compile(source, len, error);
     free(source); return view;
 }
@@ -147,7 +187,7 @@ static const capi_value *field(const capi_value *value, const char *name, size_t
     if (!value || value->type != CAPI_VALUE_OBJECT || !value->as.object.fields) return NULL;
     for (size_t i = 0; i < value->as.object.len; ++i) {
         const capi_field *f = &value->as.object.fields[i];
-        if (f->name && strlen(f->name) == len && !memcmp(f->name, name, len)) return &f->value;
+        if (f->name && strncmp(f->name, name, len) == 0 && f->name[len] == '\0') return &f->value;
     }
     return NULL;
 }
@@ -217,7 +257,7 @@ static int render_range(ct_render *r, const capi_template *view, size_t start, s
         if (op.kind == CT_PARTIAL) {
             const capi_template *partial = NULL;
             for (size_t p = 0; p < r->count; ++p)
-                if (r->partials[p].name && strlen(r->partials[p].name) == op.len && !memcmp(r->partials[p].name, text, op.len)) {
+                if (r->partials[p].name && strncmp(r->partials[p].name, text, op.len) == 0 && r->partials[p].name[op.len] == '\0') {
                     partial = r->partials[p].view; break;
                 }
             if (!partial || render_range(r, partial, 0, partial->count, frame, depth + 1)) return -1;

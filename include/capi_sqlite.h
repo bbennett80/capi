@@ -15,11 +15,15 @@ CAPI_NODISCARD int capi_sqlite_open(const char *path, sqlite3 **db);
  * Automatically finalized after this request's pipeline. Never finalize it
  * yourself; sqlite3_reset is available to release a cursor early. */
 CAPI_NODISCARD int capi_sqlite_prepare(capi_ctx *ctx, sqlite3 *db, const char *sql, sqlite3_stmt **stmt);
+/* Register a long-lived, caller-owned statement for automatic reset and
+ * binding cleanup after this request's pipeline. Does not finalize it. */
+CAPI_NODISCARD int capi_sqlite_use(capi_ctx *ctx, sqlite3_stmt *stmt);
 /* Values are copied with SQLITE_TRANSIENT. Empty values stay empty, not NULL. */
 CAPI_NODISCARD int capi_sqlite_bind_text(sqlite3_stmt *stmt, int index, capi_str value);
 CAPI_NODISCARD int capi_sqlite_bind_blob(sqlite3_stmt *stmt, int index, capi_str value);
-/* Request-owned copy, stable across step/reset. SQL NULL -> {NULL, 0}. */
+/* Request-owned copies, stable across step/reset. SQL NULL -> {NULL, 0}. */
 CAPI_NODISCARD int capi_sqlite_copy_text(capi_ctx *ctx, sqlite3_stmt *stmt, int column, capi_str *value);
+CAPI_NODISCARD int capi_sqlite_copy_blob(capi_ctx *ctx, sqlite3_stmt *stmt, int column, capi_str *value);
 
 typedef struct capi_sqlite_tx capi_sqlite_tx;
 typedef enum { CAPI_SQLITE_DEFERRED, CAPI_SQLITE_IMMEDIATE } capi_sqlite_tx_mode;

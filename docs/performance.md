@@ -127,56 +127,9 @@ variance, errors, memory usage, and tail latency.
 - Scale using independent processes and upstream load balancing.
 - Measure the full service before adding complexity to the framework.
 
-## Validation recorded locally
+## Validation and history
 
-The native kqueue and fallback poll suites both passed, including
-AddressSanitizer/UndefinedBehaviorSanitizer on the native backend. Clang static
-analysis was run on the library. A Clang 22.1.6 libFuzzer run completed 997,495
-inputs in 31 seconds without a crash, seeded with valid requests and an ambiguous
-framing request. Installation and compilation of a generated consumer were
-checked in an isolated prefix.
-
-The Linux epoll backend has a CI job; it was not executed on the macOS
-development host. Fuzz smoke testing and sanitizer passes are evidence about
-the exercised cases, not a security audit.
-
-For 0.2, the SQLite adapter, templates, form decoder, and notes integration tests
-passed in sanitizer, poll, and shared builds; the core-only build also passed
-without either extension. Installed core-only and component consumers compiled
-and ran. Clang static analysis found no diagnostics in the changed runtime code.
-A template fuzz run completed 938,587 inputs in 31 seconds, and an HTTP fuzz run
-including form decoding completed 647,335 inputs in 21 seconds, without crashes.
-The notes form/redirect/escaping flow was also checked over a real loopback HTTP
-connection. These are local macOS checks; Linux is covered by the configured CI.
-
-For 0.3, the worker, async SQLite, core, network, template, and notes suites
-passed in native, poll, shared, ASan/UBSan, and separate ThreadSanitizer builds.
-Core-only builds still passed without optional libraries. Installed static and
-shared consumers ran with the worker component, and core consumers required no
-SQLite or thread package. The worker suite exercises four simultaneous producers,
-640 stress requests, queue saturation, cancellation with socket reuse, retained
-body views, per-thread resource disposal, and shutdown beyond the socket deadline.
-An additional HTTP fuzz run completed 525,038 inputs in 21 seconds without a crash.
-
-A short 0.3 Release/kqueue loopback check (64 connections, 100,000 requests)
-measured 145,155 requests/s, p50 0.362 ms, p95 0.538 ms, and p99 0.935 ms. This
-single run is a sanity check, not a statistically controlled comparison. In the
-background-work example, a health request completed in 0.652 ms while a concurrent
-artificially delayed echo took 268 ms, confirming that the delay stayed off the
-event loop. CPU/storage-heavy real workloads still need their own measurements.
-
-For 0.4, all ten suites passed in native, poll, shared, ASan/UBSan, and separate
-ThreadSanitizer builds. The dependency-free core-only build passed its five
-suites. New checks cover compiler diagnostics, allocation fault injection,
-arena budgets, integer conversion, first-error preservation, and exactly-once
-transport reports, including cancellation followed by late cleanup errors.
-Installed static/shared consumers and a freshly scaffolded application compiled;
-the shared libraries use the distinct 0.4 ABI name. Direct C11 compilation of
-the core and hello example also succeeded.
-
-HTTP/input fuzzing completed 523,031 inputs and template fuzzing completed
-473,796 inputs, each in 21 seconds, without a crash or sanitizer diagnostic.
-A short Release/kqueue loopback run (64 connections, 100,000 requests) measured
-150,387 requests/s, p50 0.359 ms, p95 0.495 ms, and p99 0.736 ms. This remains
-a single local sanity check, not a controlled performance comparison. These
-checks ran on macOS; the Linux CI job was not run locally.
+For release-by-release validation records and changes (0.1 through 0.5), see
+[CHANGELOG.md](../CHANGELOG.md). Run `./tools/check.sh` to execute the native
+Release, ASan/UBSan, forced-poll, core-only, ThreadSanitizer, installed-consumer,
+and libFuzzer verification matrix locally.

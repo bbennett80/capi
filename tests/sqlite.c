@@ -3,7 +3,7 @@
 #include "support.h"
 #include <unistd.h>
 
-typedef struct { sqlite3 *db; int mode; } fixture;
+typedef struct { sqlite3 *db; sqlite3_stmt *cached; int mode; } fixture;
 static void insert(capi_ctx *ctx) {
     fixture *f = capi_data(ctx);
     capi_sqlite_tx *tx;
@@ -33,14 +33,37 @@ static void query(capi_ctx *ctx) {
     CHECK(sqlite3_step(stmt) == SQLITE_ROW);
     CHECK(sqlite3_column_type(stmt, 1) == SQLITE_BLOB);
     CHECK(sqlite3_column_bytes(stmt, 1) == 0);
-    capi_str text, null_value;
+    capi_str text, blob, null_value;
     CHECK(capi_sqlite_copy_text(ctx, stmt, 0, &text) == SQLITE_OK);
+    CHECK(capi_sqlite_copy_blob(ctx, stmt, 1, &blob) == SQLITE_OK);
+    CHECK(blob.data != NULL && blob.len == 0);
     CHECK(capi_sqlite_copy_text(ctx, stmt, 2, &null_value) == SQLITE_OK);
     CHECK(null_value.data == NULL && null_value.len == 0);
+    CHECK(capi_sqlite_copy_blob(ctx, stmt, 2, &null_value) == SQLITE_OK);
+    CHECK(null_value.data == NULL && null_value.len == 0);
     CHECK(capi_sqlite_copy_text(ctx, stmt, 99, &null_value) == SQLITE_MISUSE);
+    CHECK(capi_sqlite_copy_blob(ctx, stmt, 99, &null_value) == SQLITE_MISUSE);
     CHECK(sqlite3_step(stmt) == SQLITE_DONE);
     /* The copied column remains valid after the cursor advanced. */
     capi_write(ctx, text.data, text.len);
+}
+static void cached_read(capi_ctx *ctx) {
+    fixture *f = capi_data(ctx);
+    CHECK(capi_sqlite_use(ctx, f->cached) == SQLITE_OK);
+    CHECK(capi_sqlite_bind_blob(f->cached, 1, capi_body(ctx)) == SQLITE_OK);
+    CHECK(sqlite3_step(f->cached) == SQLITE_ROW);
+    capi_str out;
+    CHECK(capi_sqlite_copy_blob(ctx, f->cached, 0, &out) == SQLITE_OK);
+    capi_write(ctx, out.data, out.len);
+}
+static void arena_tight(capi_ctx *ctx) {
+    fixture *f = capi_data(ctx);
+    sqlite3_stmt *stmt;
+    CHECK(capi_sqlite_prepare(ctx, f->db, "SELECT body FROM notes LIMIT 1", &stmt) == SQLITE_OK);
+    CHECK(sqlite3_step(stmt) == SQLITE_ROW);
+    capi_str text;
+    CHECK(capi_sqlite_copy_text(ctx, stmt, 0, &text) == SQLITE_NOMEM);
+    CHECK(capi_request_error(ctx).code == CAPI_ERROR_MEMORY_LIMIT);
 }
 static void invalid(capi_ctx *ctx) {
     fixture *f = capi_data(ctx);
@@ -102,20 +125,41 @@ static void lifecycle(void) {
     CHECK(capi_route(app, CAPI_GET, "/", query, &f) == 0);
     CHECK(capi_route(app, CAPI_GET, "/invalid", invalid, &f) == 0);
     CHECK(capi_route(app, CAPI_GET, "/constraint", constraint, &f) == 0);
+    CHECK(sqlite3_prepare_v2(f.db, "SELECT ?1", -1, &f.cached, NULL) == SQLITE_OK);
+    CHECK(capi_route(app, CAPI_POST, "/cached", cached_read, &f) == 0);
     for (int mode = 0; mode < 4; ++mode) {
         f.mode = mode;
         capi_result r = request_text(app, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\n<&>'", mode == 3 ? 500 : 200);
         if (mode == 3) body_equals(&r, "Internal Server Error\n"); else body_equals(&r, "done");
         capi_result_free(&r);
         CHECK(count(f.db) == (mode >= 1 ? 1 : 0));
-        CHECK(sqlite3_get_autocommit(f.db)); CHECK(sqlite3_next_stmt(f.db, NULL) == NULL);
+        CHECK(sqlite3_get_autocommit(f.db)); CHECK(sqlite3_next_stmt(f.db, f.cached) == NULL);
     }
     capi_result r = request_text(app, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", 200);
     body_equals(&r, "<&>'"); capi_result_free(&r);
+    const char cached_req[] = "POST /cached HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\na\0b";
+    r = request_bytes(app, cached_req, sizeof(cached_req) - 1, 200);
+    capi_str bv = response_body_view(&r); CHECK(bv.len == 3 && !memcmp(bv.data, "a\0b", 3)); capi_result_free(&r);
+    /* Second call verifies capi_sqlite_use reset + cleared bindings cleanly. */
+    r = request_text(app, "POST /cached HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nok", 200);
+    body_equals(&r, "ok"); capi_result_free(&r);
+    CHECK(sqlite3_finalize(f.cached) == SQLITE_OK); f.cached = NULL;
     r = request_text(app, "GET /invalid HTTP/1.1\r\nHost: x\r\n\r\n", 200);
     body_equals(&r, "checked"); capi_result_free(&r);
     r = request_text(app, "GET /constraint HTTP/1.1\r\nHost: x\r\n\r\n", 409); capi_result_free(&r);
     CHECK(sqlite3_get_autocommit(f.db)); CHECK(sqlite3_next_stmt(f.db, NULL) == NULL);
+    /* Tight arena budget causes copy_text to return SQLITE_NOMEM with memory_limit recorded. */
+    capi_app *tight = capi_app_new(); CHECK(tight);
+    capi_limits limits = capi_limits_default(); limits.max_arena_bytes = 256;
+    CHECK(capi_app_limits(tight, limits) == 0);
+    CHECK(capi_route(tight, CAPI_GET, "/tight", arena_tight, &f) == 0);
+    CHECK(sqlite3_exec(f.db, "UPDATE notes SET body = zeroblob(500)", NULL, NULL, NULL) == SQLITE_OK);
+    r = request_text(tight, "GET /tight HTTP/1.1\r\nHost: x\r\n\r\n", 500); capi_result_free(&r);
+    capi_app_free(tight);
+    /* Open failure path still yields clean closeable handle. */
+    sqlite3 *bad = NULL;
+    CHECK(capi_sqlite_open("/nonexistent/directory/capi.db", &bad) != SQLITE_OK);
+    CHECK(sqlite3_close(bad) == SQLITE_OK);
     capi_app_free(app); CHECK(sqlite3_close(f.db) == SQLITE_OK);
 }
 static void disk_and_locking(void) {
@@ -139,8 +183,8 @@ static void disk_and_locking(void) {
     CHECK(capi_sqlite_open(path, &f.db) == SQLITE_OK); CHECK(count(f.db) == 1);
     CHECK(capi_route(app, CAPI_GET, "/", query, &f) == 0);
     r = request_text(app, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", 200);
-    const char *body = response_body(&r);
-    CHECK(r.len - (size_t)(body - r.data) == 3 && !memcmp(body, "a\0b", 3)); capi_result_free(&r);
+    capi_str body = response_body_view(&r);
+    CHECK(body.len == 3 && !memcmp(body.data, "a\0b", 3)); capi_result_free(&r);
     capi_app_free(app); CHECK(sqlite3_close(f.db) == SQLITE_OK); CHECK(unlink(path) == 0);
 }
 int main(void) {

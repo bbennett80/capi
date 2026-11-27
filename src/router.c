@@ -35,15 +35,10 @@ void capi_router_free(capi_router *router) {
 }
 const char *capi_router_error(const capi_router *router) { return router ? router->error : "null router"; }
 
-/* Share the core's pattern validation instead of maintaining another grammar.
- * This setup-only probe never executes handlers or retains user data. */
-static int validate(char error[160], capi_method method, const char *path, capi_handler handler, void *data) {
+/* Share the core's pattern validation directly, with no temporary allocation. */
+static int validate(char error[160], capi_method method, const char *path, capi_handler handler) {
     if (!path) return fail(error, "route path must not be NULL");
-    capi_app *probe = capi_app_new();
-    if (!probe) return fail(error, "out of memory");
-    int result = capi_route(probe, method, *path ? path : "/", handler, data);
-    if (result) fail(error, capi_app_error(probe));
-    capi_app_free(probe); return result;
+    return cp_route_validate(method, *path ? path : "/", handler, error, 160);
 }
 static void unused_handler(capi_ctx *ctx) { (void)ctx; }
 static int validate_prefix(char error[160], const char *prefix) {
@@ -52,7 +47,7 @@ static int validate_prefix(char error[160], const char *prefix) {
     if (len > 1 && prefix[len - 1] == '/') return fail(error, "router prefix must not end with a slash");
     for (size_t i = 0; i < len; ++i)
         if (prefix[i] == '*' && (!i || prefix[i - 1] == '/')) return fail(error, "router prefix cannot contain a catch-all");
-    return validate(error, CAPI_GET, prefix, unused_handler, NULL);
+    return validate(error, CAPI_GET, prefix, unused_handler);
 }
 static char *join(char error[160], const char *prefix, const char *path) {
     if (!strcmp(prefix, "/")) prefix = "";
@@ -106,7 +101,7 @@ static void append(capi_router *router, router_route *route) {
 }
 int capi_router_route(capi_router *router, capi_method method, const char *path, capi_handler handler, void *data) {
     if (!router) return -1;
-    if (validate(router->error, method, path, handler, data)) return -1;
+    if (validate(router->error, method, path, handler)) return -1;
     if (router->nroutes == MAX_ROUTER_ROUTES) return fail(router->error, "router route limit exceeded (4096)");
     if (conflict(router, method, path)) return fail(router->error, "duplicate route shape and method in router");
     router_route *r = copy_entry(router->error, path, method, handler, data, NULL, 0);
@@ -138,7 +133,7 @@ int capi_router_include(capi_router *parent, const char *prefix, const capi_rout
         if (r->nmiddleware) memcpy(chain + child->nmiddleware, r->middleware, r->nmiddleware * sizeof(*chain));
         char *path = join(parent->error, prefix, r->path);
         if (!path) goto error;
-        if (validate(parent->error, r->method, path, r->handler, r->data)) { free(path); goto error; }
+        if (validate(parent->error, r->method, path, r->handler)) { free(path); goto error; }
         if (conflict(parent, r->method, path) || conflict(&pending, r->method, path)) {
             fail(parent->error, "duplicate route shape and method in router include"); free(path); goto error;
         }
@@ -157,7 +152,7 @@ error:
     free_routes(pending.first); return -1;
 }
 int capi_include_router(capi_app *app, const char *prefix, const capi_router *router) {
-    if (!app) return -1;
+    if (!app || cp_app_frozen(app)) return -1;
     if (!router) return fail(app->error, "include requires a router");
     if (validate_prefix(app->error, prefix)) return -1;
     if (!router->nroutes) return 0;
