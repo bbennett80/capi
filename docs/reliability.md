@@ -135,6 +135,7 @@ typedef struct {
     uint64_t id;           /* monotonic per-app request ID (starts at 1) */
     capi_str method;       /* borrowed; may be empty for malformed/incomplete requests */
     capi_str path;         /* borrowed; may be empty for malformed/incomplete requests */
+    capi_str remote_addr;  /* client IP address; empty for capi_dispatch */
     int status;            /* serialized HTTP status, or 0 if none was prepared */
     capi_outcome outcome;
     uint64_t duration_ms;  /* time as current request through transport completion */

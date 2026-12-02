@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "internal.h"
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -31,6 +32,8 @@ typedef struct cp_connection {
     uint64_t activity, started;
     capi_ctx *ctx;
     capi_outcome failure;
+    char remote_addr[48];
+    size_t remote_addr_len;
 } cp_connection;
 
 struct capi_async {
@@ -62,6 +65,10 @@ struct capi_server {
     uint32_t *free_slots;
     size_t active, nfree;
     cp_poll_entry *poll_entries;
+    atomic_size_t stat_active;
+    atomic_size_t stat_in_flight;
+    atomic_uint_fast64_t stat_accepted;
+    atomic_uint_fast64_t stat_rejected_capacity;
     char error[160];
 };
 
@@ -83,6 +90,7 @@ capi_async *capi_async_begin(capi_ctx *ctx) {
     pending->handler_data = ctx->data;
     pending->started = cp_now_ms();
     ++ctx->server->in_flight;
+    atomic_store_explicit(&ctx->server->stat_in_flight, ctx->server->in_flight, memory_order_relaxed);
     ctx->async = pending;
     return pending;
 }
@@ -153,6 +161,7 @@ static void connection_close(capi_server *s, cp_connection *c, capi_outcome outc
     uint32_t slot = (uint32_t)(c - s->connections);
     uint32_t pos = c->active_pos;
     uint32_t last = s->active_slots[--s->active];
+    atomic_store_explicit(&s->stat_active, s->active, memory_order_relaxed);
     if (pos < s->active) {
         s->active_slots[pos] = last;
         s->connections[last].active_pos = pos;
@@ -172,6 +181,15 @@ static int server_error(capi_server *s, const char *operation) {
 
 const char *capi_server_error(const capi_server *s) { return s ? s->error : "null server"; }
 
+void capi_server_get_stats(const capi_server *s, capi_server_stats *stats) {
+    if (!s || !stats) return;
+    stats->active_connections = atomic_load_explicit(&s->stat_active, memory_order_relaxed);
+    stats->max_connections = s->options.max_connections;
+    stats->in_flight_async = atomic_load_explicit(&s->stat_in_flight, memory_order_relaxed);
+    stats->accepted_total = atomic_load_explicit(&s->stat_accepted, memory_order_relaxed);
+    stats->rejected_capacity_total = atomic_load_explicit(&s->stat_rejected_capacity, memory_order_relaxed);
+}
+
 capi_server *capi_server_listen(capi_app *app, capi_server_options options) {
     if (!app) { errno = EINVAL; return NULL; }
     if (!options.max_connections) options.max_connections = 4096;
@@ -189,6 +207,10 @@ capi_server *capi_server_listen(capi_app *app, capi_server_options options) {
     atomic_init(&s->stop, false);
     atomic_init(&s->completed, NULL);
     atomic_init(&s->posting, 0);
+    atomic_init(&s->stat_active, 0);
+    atomic_init(&s->stat_in_flight, 0);
+    atomic_init(&s->stat_accepted, 0);
+    atomic_init(&s->stat_rejected_capacity, 0);
     s->listener = s->wake[0] = s->wake[1] = -1;
     s->reactor.fd = -1;
     s->connections = calloc(options.max_connections, sizeof(*s->connections));
@@ -276,14 +298,30 @@ void capi_server_free(capi_server *s) {
     free(s);
 }
 
+static void format_peer_addr(const struct sockaddr_storage *addr, char out[48], size_t *out_len) {
+    out[0] = '\0';
+    *out_len = 0;
+    const void *src = NULL;
+    if (addr->ss_family == AF_INET) src = &((const struct sockaddr_in *)addr)->sin_addr;
+    else if (addr->ss_family == AF_INET6) src = &((const struct sockaddr_in6 *)addr)->sin6_addr;
+    if (src && inet_ntop(addr->ss_family, src, out, 48)) *out_len = strlen(out);
+}
+
 static void accept_connections(capi_server *s) {
     for (int accepted = 0; accepted < CP_BATCH && !s->stop; ++accepted) {
-        int fd = accept(s->listener, NULL, NULL);
+        struct sockaddr_storage peer = {0};
+        socklen_t peer_len = sizeof(peer);
+        int fd = accept(s->listener, (struct sockaddr *)&peer, &peer_len);
         if (fd < 0) {
             if (errno == EINTR) { --accepted; continue; }
             return;
         }
-        if (!s->nfree || fd_prepare(fd)) { close(fd); continue; }
+        if (!s->nfree) {
+            atomic_fetch_add_explicit(&s->stat_rejected_capacity, 1, memory_order_relaxed);
+            close(fd);
+            continue;
+        }
+        if (fd_prepare(fd)) { close(fd); continue; }
         int one = 1;
         (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 #ifdef SO_NOSIGPIPE
@@ -295,6 +333,9 @@ static void accept_connections(capi_server *s) {
         if (++c->generation == 0) ++c->generation;
         c->active_pos = (uint32_t)s->active;
         s->active_slots[s->active++] = slot;
+        atomic_store_explicit(&s->stat_active, s->active, memory_order_relaxed);
+        atomic_fetch_add_explicit(&s->stat_accepted, 1, memory_order_relaxed);
+        format_peer_addr(&peer, c->remote_addr, &c->remote_addr_len);
         c->writing = c->closing = c->armed_write = false;
         c->body_len = c->sent = c->consumed = c->scan_offset = 0;
         c->started = 0; c->activity = cp_now_ms();
@@ -332,7 +373,8 @@ static int prepare_request(capi_server *s, cp_connection *c) {
         if (!c->ctx) { request_memory_failure(s, c, "request_context"); return -1; }
     }
     int result = cp_request_begin(c->ctx, s->app, c->input.data, c->input.len, &c->body,
-                                  &c->consumed, &c->scan_offset, s, c, c->started);
+                                  &c->consumed, &c->scan_offset, s, c, c->started,
+                                  c->remote_addr, c->remote_addr_len);
     if (result != 1) return result;
     if (c->ctx->async) {
         cp_reactor_unwatch(&s->reactor, c->fd);
@@ -495,6 +537,7 @@ static void drain_completions(capi_server *s) {
             }
         }
         --s->in_flight;
+        atomic_store_explicit(&s->stat_in_flight, s->in_flight, memory_order_relaxed);
         free(pending);
     }
 }

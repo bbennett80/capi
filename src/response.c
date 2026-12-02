@@ -1,7 +1,9 @@
 #define _POSIX_C_SOURCE 200809L
 #include "internal.h"
 #include <errno.h>
+#include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -12,6 +14,15 @@ void capi_status(capi_ctx *ctx, int status) {
 }
 
 int capi_response_status(const capi_ctx *ctx) { return ctx ? ctx->status : 0; }
+
+capi_str capi_response_header(const capi_ctx *ctx, const char *name) {
+    if (!ctx || !name || !*name) return (capi_str){NULL, 0};
+    size_t len = strlen(name);
+    for (size_t i = 0; i < ctx->nresponse_headers; ++i)
+        if (cp_caseeq_n(ctx->response_headers[i].name, name, len))
+            return ctx->response_headers[i].value;
+    return (capi_str){NULL, 0};
+}
 
 static int put_header(capi_ctx *ctx, const char *name, const char *value, bool replace, const char *op) {
     if (!ctx || ctx->failed) return -1;
@@ -82,6 +93,68 @@ void capi_remove_header(capi_ctx *ctx, const char *name) {
             ctx->response_headers[dst++] = ctx->response_headers[src];
     }
     ctx->nresponse_headers = dst;
+}
+
+static bool valid_cookie_value(const char *s) {
+    for (const char *p = s; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        /* RFC 6265 cookie-octet: US-ASCII excluding CTLs, whitespace, DQUOTE, comma, semicolon, backslash */
+        if (c <= 0x20 || c >= 0x7f || c == '"' || c == ',' || c == ';' || c == '\\') return false;
+    }
+    return true;
+}
+
+static bool valid_cookie_attr(const char *s) {
+    if (!*s) return false;
+    for (const char *p = s; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (c < 0x20 || c >= 0x7f || c == ';') return false;
+    }
+    return true;
+}
+
+int capi_set_cookie(capi_ctx *ctx, const char *name, const char *value, capi_cookie_options options) {
+    if (!ctx || ctx->failed) return -1;
+    if (!name || !*name || !value) {
+        cp_fail(ctx, CAPI_ERROR_ARGUMENT, "capi_set_cookie", 0);
+        return -1;
+    }
+    for (const char *p = name; *p; ++p) {
+        if (!cp_token((unsigned char)*p)) {
+            cp_fail(ctx, CAPI_ERROR_HEADER, "capi_set_cookie", 0);
+            return -1;
+        }
+    }
+    if (!valid_cookie_value(value) ||
+        (options.path && !valid_cookie_attr(options.path)) ||
+        (options.domain && !valid_cookie_attr(options.domain)) ||
+        options.same_site < CAPI_SAMESITE_UNSET || options.same_site > CAPI_SAMESITE_NONE) {
+        cp_fail(ctx, CAPI_ERROR_HEADER, "capi_set_cookie", 0);
+        return -1;
+    }
+    cp_buf buf = {0};
+    size_t limit = ctx->app->limits.max_header_bytes;
+    int rc = cp_buf_printf(&buf, limit, "%s=%s", name, value);
+    if (rc == CP_BUF_OK && options.path) rc = cp_buf_printf(&buf, limit, "; Path=%s", options.path);
+    if (rc == CP_BUF_OK && options.domain) rc = cp_buf_printf(&buf, limit, "; Domain=%s", options.domain);
+    if (rc == CP_BUF_OK && options.has_max_age) rc = cp_buf_printf(&buf, limit, "; Max-Age=%" PRId64, options.max_age);
+    if (rc == CP_BUF_OK && options.secure) rc = cp_buf_append(&buf, "; Secure", 8, limit);
+    if (rc == CP_BUF_OK && options.http_only) rc = cp_buf_append(&buf, "; HttpOnly", 10, limit);
+    if (rc == CP_BUF_OK && options.same_site != CAPI_SAMESITE_UNSET) {
+        const char *ss = options.same_site == CAPI_SAMESITE_LAX ? "; SameSite=Lax" :
+                         options.same_site == CAPI_SAMESITE_STRICT ? "; SameSite=Strict" : "; SameSite=None";
+        rc = cp_buf_append(&buf, ss, strlen(ss), limit);
+    }
+    if (rc == CP_BUF_OK) rc = cp_buf_append(&buf, "", 1, limit < SIZE_MAX ? limit + 1 : SIZE_MAX);
+    if (rc != CP_BUF_OK) {
+        free(buf.data);
+        cp_fail(ctx, rc == CP_BUF_LIMIT ? CAPI_ERROR_HEADER_LIMIT : CAPI_ERROR_OUT_OF_MEMORY,
+                "capi_set_cookie", rc == CP_BUF_OOM ? ENOMEM : 0);
+        return -1;
+    }
+    int added = capi_add_header(ctx, "Set-Cookie", buf.data);
+    free(buf.data);
+    return added;
 }
 
 int capi_write(capi_ctx *ctx, const void *bytes, size_t len) {

@@ -99,6 +99,7 @@ typedef enum {
 typedef struct {
     uint64_t id;
     capi_str method, path;
+    capi_str remote_addr; /* client IP (empty for capi_dispatch) */
     int status; /* serialized response status; 0 if none was prepared */
     capi_outcome outcome;
     uint64_t duration_ms; /* time as current request through transport completion */
@@ -131,8 +132,11 @@ void capi_fail(capi_ctx *ctx); /* substitute a clean 500 at finalization */
 void capi_fail_with(capi_ctx *ctx, capi_error_code code, const char *operation);
 
 capi_str capi_request_method(const capi_ctx *ctx);
+capi_str capi_target(const capi_ctx *ctx); /* raw target including ?query */
 capi_str capi_path(const capi_ctx *ctx); /* raw, query excluded */
+capi_str capi_query_raw(const capi_ctx *ctx); /* raw query string without '?' */
 capi_str capi_body(const capi_ctx *ctx);
+capi_str capi_remote_addr(const capi_ctx *ctx); /* client IP; empty in dispatch */
 capi_str capi_header(const capi_ctx *ctx, const char *name); /* case insensitive */
 capi_str capi_param(const capi_ctx *ctx, const char *name); /* raw path segment */
 typedef enum {
@@ -146,30 +150,90 @@ typedef enum {
 CAPI_NODISCARD capi_input_result capi_query(capi_ctx *ctx, const char *name, capi_str *value);
 /* URL-encoded bodies only; charset parameters accepted. No multipart. */
 CAPI_NODISCARD capi_input_result capi_form(capi_ctx *ctx, const char *name, capi_str *value);
-/* Zero-initialized cursor for iterating all decoded query or form pairs. */
+/* Percent-decoded path capture (+ stays literal per RFC 3986), allocated in ctx. */
+CAPI_NODISCARD capi_input_result capi_param_decoded(capi_ctx *ctx, const char *name, capi_str *value);
+/* Zero-initialized cursor for iterating headers, cookies, query, or form pairs. */
 typedef struct { size_t offset; } capi_cursor;
+CAPI_NODISCARD capi_input_result capi_header_next(const capi_ctx *ctx, capi_cursor *cursor, capi_str *name, capi_str *value);
 CAPI_NODISCARD capi_input_result capi_query_next(capi_ctx *ctx, capi_cursor *cursor, capi_str *name, capi_str *value);
 CAPI_NODISCARD capi_input_result capi_form_next(capi_ctx *ctx, capi_cursor *cursor, capi_str *name, capi_str *value);
+/* RFC 6265 Cookie header parsing (zero-copy views into request headers). */
+CAPI_NODISCARD capi_input_result capi_cookie(const capi_ctx *ctx, const char *name, capi_str *value);
+CAPI_NODISCARD capi_input_result capi_cookie_next(const capi_ctx *ctx, capi_cursor *cursor, capi_str *name, capi_str *value);
 /* Strict decimal integer, optional sign, no whitespace/hex/trailing bytes.
  * Inclusive bounds. Every non-FOUND result zeroes *value when non-NULL. */
 CAPI_NODISCARD capi_input_result capi_str_i64(capi_str input, int64_t minimum, int64_t maximum, int64_t *value);
 CAPI_NODISCARD capi_input_result capi_param_i64(capi_ctx *ctx, const char *name, int64_t minimum, int64_t maximum, int64_t *value);
 CAPI_NODISCARD capi_input_result capi_query_i64(capi_ctx *ctx, const char *name, int64_t minimum, int64_t maximum, int64_t *value);
 CAPI_NODISCARD capi_input_result capi_form_i64(capi_ctx *ctx, const char *name, int64_t minimum, int64_t maximum, int64_t *value);
+/* Strict unsigned 64-bit decimal integer (digits only, optional '+'). */
+CAPI_NODISCARD capi_input_result capi_str_u64(capi_str input, uint64_t minimum, uint64_t maximum, uint64_t *value);
+CAPI_NODISCARD capi_input_result capi_param_u64(capi_ctx *ctx, const char *name, uint64_t minimum, uint64_t maximum, uint64_t *value);
+CAPI_NODISCARD capi_input_result capi_query_u64(capi_ctx *ctx, const char *name, uint64_t minimum, uint64_t maximum, uint64_t *value);
+CAPI_NODISCARD capi_input_result capi_form_u64(capi_ctx *ctx, const char *name, uint64_t minimum, uint64_t maximum, uint64_t *value);
+/* Strict finite decimal floating-point (no whitespace, hex, NaN, Inf). */
+CAPI_NODISCARD capi_input_result capi_str_f64(capi_str input, double minimum, double maximum, double *value);
+CAPI_NODISCARD capi_input_result capi_param_f64(capi_ctx *ctx, const char *name, double minimum, double maximum, double *value);
+CAPI_NODISCARD capi_input_result capi_query_f64(capi_ctx *ctx, const char *name, double minimum, double maximum, double *value);
+CAPI_NODISCARD capi_input_result capi_form_f64(capi_ctx *ctx, const char *name, double minimum, double maximum, double *value);
+/* Strict boolean: "true"/"1" -> true, "false"/"0" -> false. */
+CAPI_NODISCARD capi_input_result capi_str_bool(capi_str input, bool *value);
+CAPI_NODISCARD capi_input_result capi_param_bool(capi_ctx *ctx, const char *name, bool *value);
+CAPI_NODISCARD capi_input_result capi_query_bool(capi_ctx *ctx, const char *name, bool *value);
+CAPI_NODISCARD capi_input_result capi_form_bool(capi_ctx *ctx, const char *name, bool *value);
 const char *capi_input_name(capi_input_result result);
 capi_str capi_str_from(const char *text);
 bool capi_str_eq(capi_str value, const char *text);
 bool capi_str_caseeq(capi_str value, const char *text);
 bool capi_utf8_valid(capi_str string);
 
+/* Arena-allocated, strict RFC 8259 JSON parser (max nesting depth 64). */
+typedef struct capi_json_val capi_json_val;
+typedef enum {
+    CAPI_JSON_NULL, CAPI_JSON_BOOL, CAPI_JSON_NUMBER,
+    CAPI_JSON_STRING, CAPI_JSON_ARRAY, CAPI_JSON_OBJECT
+} capi_json_type;
+CAPI_NODISCARD capi_input_result capi_json_parse(capi_ctx *ctx, capi_str input, const capi_json_val **out);
+/* Requires Content-Type: application/json (or *+json); else CAPI_INPUT_CONTENT_TYPE. */
+CAPI_NODISCARD capi_input_result capi_json_body(capi_ctx *ctx, const capi_json_val **out);
+capi_json_type capi_json_type_of(const capi_json_val *val);
+size_t capi_json_len(const capi_json_val *val);
+const capi_json_val *capi_json_get(const capi_json_val *obj, const char *key);
+const capi_json_val *capi_json_at(const capi_json_val *arr, size_t index);
+bool capi_json_pair(const capi_json_val *obj, size_t index, capi_str *key, const capi_json_val **val);
+CAPI_NODISCARD capi_input_result capi_json_as_str(const capi_json_val *val, capi_str *out);
+CAPI_NODISCARD capi_input_result capi_json_as_i64(const capi_json_val *val, int64_t minimum, int64_t maximum, int64_t *out);
+CAPI_NODISCARD capi_input_result capi_json_as_u64(const capi_json_val *val, uint64_t minimum, uint64_t maximum, uint64_t *out);
+CAPI_NODISCARD capi_input_result capi_json_as_f64(const capi_json_val *val, double minimum, double maximum, double *out);
+CAPI_NODISCARD capi_input_result capi_json_as_bool(const capi_json_val *val, bool *out);
+CAPI_NODISCARD capi_input_result capi_json_field_str(const capi_json_val *obj, const char *key, capi_str *out);
+CAPI_NODISCARD capi_input_result capi_json_field_i64(const capi_json_val *obj, const char *key, int64_t minimum, int64_t maximum, int64_t *out);
+CAPI_NODISCARD capi_input_result capi_json_field_u64(const capi_json_val *obj, const char *key, uint64_t minimum, uint64_t maximum, uint64_t *out);
+CAPI_NODISCARD capi_input_result capi_json_field_f64(const capi_json_val *obj, const char *key, double minimum, double maximum, double *out);
+CAPI_NODISCARD capi_input_result capi_json_field_bool(const capi_json_val *obj, const char *key, bool *out);
+
 void capi_status(capi_ctx *ctx, int status);
 int capi_response_status(const capi_ctx *ctx);
+capi_str capi_response_header(const capi_ctx *ctx, const char *name); /* case insensitive */
 /* Copies both strings. set replaces existing headers case-insensitively;
  * add appends an additional header (e.g. multiple Set-Cookie fields).
  * CR/LF are rejected. Framing headers are owned by capi. */
 int capi_set_header(capi_ctx *ctx, const char *name, const char *value);
 int capi_add_header(capi_ctx *ctx, const char *name, const char *value);
 void capi_remove_header(capi_ctx *ctx, const char *name);
+typedef enum {
+    CAPI_SAMESITE_UNSET = 0, CAPI_SAMESITE_LAX, CAPI_SAMESITE_STRICT, CAPI_SAMESITE_NONE
+} capi_samesite;
+typedef struct {
+    const char *path;
+    const char *domain;
+    int64_t max_age;
+    bool has_max_age;
+    bool secure;
+    bool http_only;
+    capi_samesite same_site;
+} capi_cookie_options;
+int capi_set_cookie(capi_ctx *ctx, const char *name, const char *value, capi_cookie_options options);
 int capi_write(capi_ctx *ctx, const void *bytes, size_t len);
 int capi_printf(capi_ctx *ctx, const char *format, ...) CAPI_PRINTF(2, 3);
 int capi_text(capi_ctx *ctx, int status, const char *text);
@@ -178,6 +242,57 @@ int capi_json(capi_ctx *ctx, int status, const char *json);
 /* Appends a quoted, escaped JSON string; validates UTF-8. */
 int capi_json_string(capi_ctx *ctx, capi_str string);
 int capi_redirect(capi_ctx *ctx, int status, const char *location);
+
+/* Zero-allocation structured JSON writer over capi_ctx (max nesting depth 64). */
+typedef struct {
+    capi_ctx *ctx;
+    uint64_t need_comma;
+    uint64_t in_object;
+    int depth;
+    bool expect_value;
+    bool failed;
+} capi_json_writer;
+int capi_json_begin(capi_json_writer *w, capi_ctx *ctx, int status);
+int capi_json_object_begin(capi_json_writer *w);
+int capi_json_object_end(capi_json_writer *w);
+int capi_json_array_begin(capi_json_writer *w);
+int capi_json_array_end(capi_json_writer *w);
+int capi_json_key(capi_json_writer *w, const char *key);
+int capi_json_val_str(capi_json_writer *w, capi_str value);
+int capi_json_val_text(capi_json_writer *w, const char *text);
+int capi_json_val_i64(capi_json_writer *w, int64_t value);
+int capi_json_val_u64(capi_json_writer *w, uint64_t value);
+int capi_json_val_f64(capi_json_writer *w, double value);
+int capi_json_val_bool(capi_json_writer *w, bool value);
+int capi_json_val_null(capi_json_writer *w);
+int capi_json_val_raw(capi_json_writer *w, capi_str raw_json);
+
+/* Built-in CORS middleware helper (deep-copied, owned by app, respects freeze).
+ * Refuses wildcard "*" combined with allow_credentials = true. */
+typedef struct {
+    const char *const *origins;
+    size_t norigins;
+    const char *const *methods; /* NULL: GET, POST, PUT, PATCH, DELETE, OPTIONS */
+    size_t nmethods;
+    const char *const *headers; /* NULL: Content-Type, Authorization */
+    size_t nheaders;
+    const char *const *expose_headers;
+    size_t nexpose_headers;
+    uint32_t max_age;           /* 0: omitted */
+    bool allow_credentials;
+} capi_cors_options;
+CAPI_NODISCARD int capi_cors_use(capi_app *app, const char *prefix, capi_cors_options options);
+
+/* Hardened static file serving (openat + O_NOFOLLOW, ETag/304, Range/206). */
+typedef struct {
+    const char *index_file;     /* optional, e.g. "index.html" for prefix / dir */
+    const char *cache_control;  /* optional, e.g. "public, max-age=3600" */
+    bool allow_dotfiles;        /* false (default) rejects segments starting with '.' */
+    bool disable_ranges;        /* false (default) enables single Range: bytes= */
+} capi_static_options;
+int capi_send_file(capi_ctx *ctx, const char *path);
+CAPI_NODISCARD int capi_static_mount(capi_app *app, const char *prefix,
+                                     const char *root_dir, capi_static_options options);
 
 /* Socket-free integration testing. Parses one complete HTTP request, invokes
  * the same pipeline as the server, and returns an owned wire response.
@@ -202,11 +317,21 @@ typedef struct {
     uint32_t async_timeout_ms; /* 0: 30000, total asynchronous request deadline */
 } capi_server_options;
 
+typedef struct {
+    size_t active_connections;
+    size_t max_connections;
+    size_t in_flight_async;
+    uint64_t accepted_total;
+    uint64_t rejected_capacity_total;
+} capi_server_stats;
+
 /* One event loop per server; handlers and async completions run on its thread.
  * Freeze app registration/configuration while a server uses it. */
 CAPI_NODISCARD capi_server *capi_server_listen(capi_app *app, capi_server_options options);
 uint16_t capi_server_port(const capi_server *server);
 const char *capi_server_error(const capi_server *server);
+/* Thread-safe snapshot of current server runtime counters. */
+void capi_server_get_stats(const capi_server *server, capi_server_stats *stats);
 CAPI_NODISCARD int capi_server_run(capi_server *server);
 /* Async-signal-safe and thread-safe while server is alive. May be called from
  * a handler. Stop cancels async requests; run still waits for their producers

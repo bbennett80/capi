@@ -64,8 +64,11 @@ cc -std=c11 -O2 -Iinclude src/*.c examples/hello.c -o hello
 - **Explicit memory ownership.** Request views reference the input buffer.
   Request allocations come from an aligned, zeroed arena and disappear after dispatch.
   Connection buffers are reused across requests. No per-request routing allocation.
-- **Useful response helpers.** Text, JSON, redirects, binary bodies, formatted
-  output, copied headers, and an escaping helper that validates UTF-8.
+- **Useful request & response helpers.** Arena-backed RFC 8259 JSON parser,
+  zero-allocation structured JSON writer, cookie parsing & safe `Set-Cookie`,
+  built-in CORS middleware, hardened static file serving (`openat`/`O_NOFOLLOW`,
+  `ETag`/`304`, `Range`/`206`), text/HTML/redirects/binary bodies, formatted
+  output, and UTF-8-validated escaping.
 - **Mistakes you can diagnose.** Compiler format/return-value checks, named
   input results, checked integer conversion, structured first-error callbacks,
   per-app request IDs, finished-request reports, and an arena memory budget.
@@ -304,7 +307,7 @@ capi 0.5 is a compact foundation, with an intentionally small API. Handlers and
 completions run on one event-loop thread: keep them short and move blocking work
 to an explicitly configured worker pool.
 Scale independent instances behind a proxy. There is no built-in TLS, HTTP/2,
-WebSocket, streaming, compression, multipart parser, JSON parser, or durable job
+WebSocket, streaming, compression, multipart parser, or durable job
 system. The optional worker pool runs in-process; jobs do not survive a process
 exit. The SQLite adapter is synchronous, with per-worker connections available
 through the pool's lifecycle hooks. Use a TLS reverse proxy for HTTPS.

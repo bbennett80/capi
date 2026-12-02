@@ -132,6 +132,7 @@ capi ships with test suites across every component (`tests/`):
 | `core` | `tests/test.c` | Always | HTTP/1 parsing, framing rejections, routing, middleware, input helpers, JSON escaping, response serialization |
 | `routers` | `tests/router.c` | Always | Nested router snapshots, prefix joining, scoped middleware, multi-prefix reuse, atomic conflict rollback |
 | `openapi` | `tests/openapi.c` | Always | Auto-discovery, OpenAPI 3.1.0 schema generation, router tags/security, Swagger UI escaping, custom URLs, freeze & rollback |
+| `ergonomics` | `tests/ergonomics.c` | Always | JSON parser & writer, cookies/`Set-Cookie`, `u64`/`f64`/`bool` & decoded params, CORS, hardened static files (`304`/`206`/traversal), remote IP & server stats |
 | `reliability` | `tests/reliability.c` | Always | Structured errors, first-error wins, `capi_on_finish`, arena budgets, `capi_*_i64`, live-app freeze, header limits |
 | `allocation_faults` | `tests/faults.c` | Always | Injects `malloc`/`calloc`/`realloc` failures into a private test core to verify clean OOM handling & rollback |
 | `compiler_contracts` | `tests/compile_checks.c` | GCC / Clang | Verifies `CAPI_NODISCARD` and `CAPI_PRINTF` accept valid usage and reject misuse |

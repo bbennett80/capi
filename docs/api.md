@@ -340,15 +340,20 @@ static void generate_report(capi_ctx *ctx) {
 
 ```c
 capi_str capi_request_method(const capi_ctx *ctx);
+capi_str capi_target(const capi_ctx *ctx);              /* raw target including ?query */
 capi_str capi_path(const capi_ctx *ctx);                /* raw path, query excluded */
+capi_str capi_query_raw(const capi_ctx *ctx);           /* raw query string without '?' */
 capi_str capi_body(const capi_ctx *ctx);                /* complete buffered body */
+capi_str capi_remote_addr(const capi_ctx *ctx);         /* client IP; empty in capi_dispatch */
 capi_str capi_header(const capi_ctx *ctx, const char *name); /* case-insensitive, first match */
 capi_str capi_param(const capi_ctx *ctx, const char *name);  /* raw route capture */
+CAPI_NODISCARD capi_input_result capi_header_next(const capi_ctx *ctx, capi_cursor *cursor,
+                                                  capi_str *name, capi_str *value);
 ```
 
-All five return `{NULL, 0}` if `ctx` is `NULL` or the requested header/parameter is absent.
+All view accessors return `{NULL, 0}` if `ctx` is `NULL` or the requested header/parameter is absent. Use `capi_header_next` with a zero-initialized `capi_cursor` to inspect all request headers, including repeated fields.
 
-### Decoded Query/Form Lookup, Iteration & Checked Integers
+### Decoded Query/Form/Path Lookup, Cookies & Typed Parsers
 
 ```c
 typedef enum {
@@ -366,18 +371,41 @@ typedef struct { size_t offset; } capi_cursor;
 
 CAPI_NODISCARD capi_input_result capi_query(capi_ctx *ctx, const char *name, capi_str *value);
 CAPI_NODISCARD capi_input_result capi_form(capi_ctx *ctx, const char *name, capi_str *value);
+CAPI_NODISCARD capi_input_result capi_param_decoded(capi_ctx *ctx, const char *name, capi_str *value);
 CAPI_NODISCARD capi_input_result capi_query_next(capi_ctx *ctx, capi_cursor *cursor,
                                                  capi_str *name, capi_str *value);
 CAPI_NODISCARD capi_input_result capi_form_next(capi_ctx *ctx, capi_cursor *cursor,
                                                 capi_str *name, capi_str *value);
+CAPI_NODISCARD capi_input_result capi_cookie(const capi_ctx *ctx, const char *name, capi_str *value);
+CAPI_NODISCARD capi_input_result capi_cookie_next(const capi_ctx *ctx, capi_cursor *cursor,
+                                                  capi_str *name, capi_str *value);
 
 CAPI_NODISCARD capi_input_result capi_str_i64(capi_str input, int64_t minimum, int64_t maximum, int64_t *value);
 CAPI_NODISCARD capi_input_result capi_param_i64(capi_ctx *ctx, const char *name, int64_t minimum, int64_t maximum, int64_t *value);
 CAPI_NODISCARD capi_input_result capi_query_i64(capi_ctx *ctx, const char *name, int64_t minimum, int64_t maximum, int64_t *value);
 CAPI_NODISCARD capi_input_result capi_form_i64(capi_ctx *ctx, const char *name, int64_t minimum, int64_t maximum, int64_t *value);
 
+CAPI_NODISCARD capi_input_result capi_str_u64(capi_str input, uint64_t minimum, uint64_t maximum, uint64_t *value);
+CAPI_NODISCARD capi_input_result capi_param_u64(capi_ctx *ctx, const char *name, uint64_t minimum, uint64_t maximum, uint64_t *value);
+CAPI_NODISCARD capi_input_result capi_query_u64(capi_ctx *ctx, const char *name, uint64_t minimum, uint64_t maximum, uint64_t *value);
+CAPI_NODISCARD capi_input_result capi_form_u64(capi_ctx *ctx, const char *name, uint64_t minimum, uint64_t maximum, uint64_t *value);
+
+CAPI_NODISCARD capi_input_result capi_str_f64(capi_str input, double minimum, double maximum, double *value);
+CAPI_NODISCARD capi_input_result capi_param_f64(capi_ctx *ctx, const char *name, double minimum, double maximum, double *value);
+CAPI_NODISCARD capi_input_result capi_query_f64(capi_ctx *ctx, const char *name, double minimum, double maximum, double *value);
+CAPI_NODISCARD capi_input_result capi_form_f64(capi_ctx *ctx, const char *name, double minimum, double maximum, double *value);
+
+CAPI_NODISCARD capi_input_result capi_str_bool(capi_str input, bool *value);
+CAPI_NODISCARD capi_input_result capi_param_bool(capi_ctx *ctx, const char *name, bool *value);
+CAPI_NODISCARD capi_input_result capi_query_bool(capi_ctx *ctx, const char *name, bool *value);
+CAPI_NODISCARD capi_input_result capi_form_bool(capi_ctx *ctx, const char *name, bool *value);
+
 const char *capi_input_name(capi_input_result result);
 ```
+
+- **`capi_param_decoded`:** Percent-decodes `%XX` into the request arena while preserving literal `+` per RFC 3986 path syntax.
+- **Cookies (`capi_cookie`, `capi_cookie_next`):** Zero-copy RFC 6265 parsing across all `Cookie` request headers (stripping optional surrounding double quotes and skipping malformed nameless pairs).
+- **Typed parsers (`u64`, `f64`, `bool`):** Follow the same strict grammar and zeroing contract as `capi_*_i64` — `u64` accepts unsigned decimals; `f64` accepts finite decimal/scientific notation only (rejecting `NaN`, `Inf`, hex, and whitespace); `bool` accepts `"true"`, `"false"`, `"1"`, or `"0"`.
 
 Key semantics:
 - **Every failure is negative (`< 0`).** Input errors alone do **not** mark the response failed — except `CAPI_INPUT_NO_MEMORY`, where `capi_alloc` has already tainted the response for 500 substitution.
@@ -492,15 +520,104 @@ static void parse_header_port(capi_ctx *ctx) {
 
 ---
 
+## JSON Request Parsing & Structured JSON Writer
+
+### Arena-Backed RFC 8259 JSON Parser
+
+```c
+typedef struct capi_json_val capi_json_val;
+typedef enum {
+    CAPI_JSON_NULL, CAPI_JSON_BOOL, CAPI_JSON_NUMBER,
+    CAPI_JSON_STRING, CAPI_JSON_ARRAY, CAPI_JSON_OBJECT
+} capi_json_type;
+
+CAPI_NODISCARD capi_input_result capi_json_parse(capi_ctx *ctx, capi_str input, const capi_json_val **out);
+CAPI_NODISCARD capi_input_result capi_json_body(capi_ctx *ctx, const capi_json_val **out);
+
+capi_json_type capi_json_type_of(const capi_json_val *val);
+size_t capi_json_len(const capi_json_val *val);
+const capi_json_val *capi_json_get(const capi_json_val *obj, const char *key);
+const capi_json_val *capi_json_at(const capi_json_val *arr, size_t index);
+bool capi_json_pair(const capi_json_val *obj, size_t index, capi_str *key, const capi_json_val **val);
+
+CAPI_NODISCARD capi_input_result capi_json_as_str(const capi_json_val *val, capi_str *out);
+CAPI_NODISCARD capi_input_result capi_json_as_i64(const capi_json_val *val, int64_t min, int64_t max, int64_t *out);
+CAPI_NODISCARD capi_input_result capi_json_as_u64(const capi_json_val *val, uint64_t min, uint64_t max, uint64_t *out);
+CAPI_NODISCARD capi_input_result capi_json_as_f64(const capi_json_val *val, double min, double max, double *out);
+CAPI_NODISCARD capi_input_result capi_json_as_bool(const capi_json_val *val, bool *out);
+
+CAPI_NODISCARD capi_input_result capi_json_field_str(const capi_json_val *obj, const char *key, capi_str *out);
+CAPI_NODISCARD capi_input_result capi_json_field_i64(const capi_json_val *obj, const char *key, int64_t min, int64_t max, int64_t *out);
+CAPI_NODISCARD capi_input_result capi_json_field_u64(const capi_json_val *obj, const char *key, uint64_t min, uint64_t max, uint64_t *out);
+CAPI_NODISCARD capi_input_result capi_json_field_f64(const capi_json_val *obj, const char *key, double min, double max, double *out);
+CAPI_NODISCARD capi_input_result capi_json_field_bool(const capi_json_val *obj, const char *key, bool *out);
+```
+
+- All parsed nodes and decoded strings (including `\uXXXX` and UTF-16 surrogate pairs) live in the request arena (`max_arena_bytes` bounds untrusted JSON automatically; max nesting depth 64).
+- `capi_json_body` accepts `Content-Type: application/json` and `application/*+json` (such as `application/problem+json`), returning `CAPI_INPUT_CONTENT_TYPE` otherwise.
+
+### Zero-Allocation Structured JSON Writer
+
+```c
+int capi_json_begin(capi_json_writer *w, capi_ctx *ctx, int status);
+int capi_json_object_begin(capi_json_writer *w);
+int capi_json_object_end(capi_json_writer *w);
+int capi_json_array_begin(capi_json_writer *w);
+int capi_json_array_end(capi_json_writer *w);
+int capi_json_key(capi_json_writer *w, const char *key);
+int capi_json_val_str(capi_json_writer *w, capi_str value);
+int capi_json_val_text(capi_json_writer *w, const char *text); /* NULL emits null */
+int capi_json_val_i64(capi_json_writer *w, int64_t value);
+int capi_json_val_u64(capi_json_writer *w, uint64_t value);
+int capi_json_val_f64(capi_json_writer *w, double value);      /* rejects NaN/Inf */
+int capi_json_val_bool(capi_json_writer *w, bool value);
+int capi_json_val_null(capi_json_writer *w);
+int capi_json_val_raw(capi_json_writer *w, capi_str raw_json);
+```
+
+### Example: Parsing a JSON Body and Writing a Structured JSON Response
+
+```c
+static void create_product(capi_ctx *ctx) {
+    const capi_json_val *body = NULL;
+    capi_input_result rc = capi_json_body(ctx, &body);
+    if (rc == CAPI_INPUT_NO_MEMORY) return;
+    if (rc == CAPI_INPUT_CONTENT_TYPE) { capi_text(ctx, 415, "Expected JSON\n"); return; }
+    if (rc != CAPI_INPUT_FOUND) { capi_text(ctx, 400, "Invalid JSON\n"); return; }
+
+    capi_str name;
+    double price = 0.0;
+    bool in_stock = false;
+    if (capi_json_field_str(body, "name", &name) != CAPI_INPUT_FOUND ||
+        capi_json_field_f64(body, "price", 0.0, 1000000.0, &price) != CAPI_INPUT_FOUND ||
+        capi_json_field_bool(body, "in_stock", &in_stock) != CAPI_INPUT_FOUND) {
+        capi_json(ctx, 422, "{\"error\":\"invalid fields\"}");
+        return;
+    }
+
+    capi_json_writer w;
+    capi_json_begin(&w, ctx, 201);
+    capi_json_object_begin(&w);
+    capi_json_key(&w, "name");     capi_json_val_str(&w, name);
+    capi_json_key(&w, "price");    capi_json_val_f64(&w, price);
+    capi_json_key(&w, "in_stock"); capi_json_val_bool(&w, in_stock);
+    capi_json_object_end(&w);
+}
+```
+
+---
+
 ## Writing Responses
 
 ```c
 void capi_status(capi_ctx *ctx, int status);
 int capi_response_status(const capi_ctx *ctx);
+capi_str capi_response_header(const capi_ctx *ctx, const char *name);
 
 int capi_set_header(capi_ctx *ctx, const char *name, const char *value);
 int capi_add_header(capi_ctx *ctx, const char *name, const char *value);
 void capi_remove_header(capi_ctx *ctx, const char *name);
+int capi_set_cookie(capi_ctx *ctx, const char *name, const char *value, capi_cookie_options options);
 
 int capi_write(capi_ctx *ctx, const void *bytes, size_t len);
 int capi_printf(capi_ctx *ctx, const char *format, ...) CAPI_PRINTF(2, 3);
@@ -537,13 +654,24 @@ int capi_redirect(capi_ctx *ctx, int status, const char *location);
   - Response writer/header errors taint `ctx` so finalization replaces the response with a clean `500 Internal Server Error` and closes the connection, even if your handler ignores their return value.
 - **Bodyless statuses:** `204` and `304` omit both body and `Content-Length`; `205` emits `Content-Length: 0` with no body; `HEAD` emits the generated body's `Content-Length` with no body bytes.
 
-### Example: Multiple `Set-Cookie` Headers, `capi_remove_header`, Status Inspection & Redirect
+### Example: Safe `Set-Cookie` Builder (`CAPI_SAMESITE_*`), Header Removal & Status Inspection
 
 ```c
 static void login(capi_ctx *ctx) {
-    /* Add multiple headers with the same name: */
-    capi_add_header(ctx, "Set-Cookie", "session=abc123; Path=/; HttpOnly; SameSite=Lax");
-    capi_add_header(ctx, "Set-Cookie", "theme=dark; Path=/; SameSite=Lax");
+    /* Safe Set-Cookie formatting with validation: */
+    capi_set_cookie(ctx, "session", "abc123", (capi_cookie_options){
+        .path = "/",
+        .max_age = 3600,
+        .has_max_age = true,
+        .secure = true,
+        .http_only = true,
+        .same_site = CAPI_SAMESITE_LAX,
+    });
+    capi_set_cookie(ctx, "theme", "dark", (capi_cookie_options){
+        .path = "/",
+        .same_site = CAPI_SAMESITE_STRICT,
+    });
+    /* CAPI_SAMESITE_NONE and CAPI_SAMESITE_UNSET are also supported. */
 
     /* Set a provisional header, then remove it if not needed: */
     capi_set_header(ctx, "X-Debug-Hint", "provisional");
@@ -554,10 +682,57 @@ static void login(capi_ctx *ctx) {
 
 static void add_etag_on_200(capi_ctx *ctx) {
     capi_next(ctx);
-    /* Inspect the handler's chosen status during middleware unwind: */
-    if (capi_response_status(ctx) == 200) {
+    /* Inspect status and already-set response headers during middleware unwind: */
+    if (capi_response_status(ctx) == 200 && capi_response_header(ctx, "Cache-Control").len == 0) {
         capi_set_header(ctx, "Cache-Control", "public, max-age=60");
     }
+}
+```
+
+---
+
+## Built-In CORS Middleware & Hardened Static Files
+
+### CORS (`capi_cors_use`)
+
+```c
+CAPI_NODISCARD int capi_cors_use(capi_app *app, const char *prefix, capi_cors_options options);
+```
+
+Deep-copies allowed origins, methods, headers, exposed headers, `max_age`, and `allow_credentials` into `app` (freed automatically by `capi_app_free`). Handles CORS preflight `OPTIONS` requests (`204` for allowed origins, `403` for disallowed origins), emits `Vary: Origin`, and rejects wildcard `"*"` combined with `allow_credentials = true`.
+
+```c
+const char *origins[] = {"https://app.example.com", "http://localhost:3000"};
+if (capi_cors_use(app, "/api", (capi_cors_options){
+        .origins = origins,
+        .norigins = 2,
+        .max_age = 600,
+        .allow_credentials = true,
+    })) {
+    fprintf(stderr, "cors: %s\n", capi_app_error(app));
+    return 1;
+}
+```
+
+### Static File & Directory Serving (`capi_send_file`, `capi_static_mount`)
+
+```c
+int capi_send_file(capi_ctx *ctx, const char *path);
+CAPI_NODISCARD int capi_static_mount(capi_app *app, const char *prefix,
+                                     const char *root_dir, capi_static_options options);
+```
+
+- `capi_static_mount` opens `root_dir` once at setup (`O_DIRECTORY`) and walks requested paths segment-by-segment with `openat(..., O_NOFOLLOW | O_CLOEXEC)` — immune to `..` traversal, symlink escapes, NUL bytes, backslashes, and dotfiles (unless `allow_dotfiles = true`).
+- Automatically sets MIME `Content-Type`, weak `ETag`, `Last-Modified`, optional `Cache-Control`, `Accept-Ranges: bytes`, handles `If-None-Match` / `If-Modified-Since` → `304 Not Modified`, and serves single byte ranges (`206 Partial Content` / `416 Range Not Satisfiable`) unless `disable_ranges = true`.
+- Mounted static routes are automatically excluded from OpenAPI schemas.
+
+```c
+if (capi_static_mount(app, "/assets", "./public", (capi_static_options){
+        .index_file = "index.html",
+        .cache_control = "public, max-age=3600",
+    })) {
+    fprintf(stderr, "static mount failed: %s\n", capi_app_error(app));
+    return 1;
 }
 ```
 
@@ -637,9 +812,18 @@ typedef struct {
     uint32_t async_timeout_ms;    /* 0: 30000 ms (total async request deadline) */
 } capi_server_options;
 
+typedef struct {
+    size_t active_connections;
+    size_t max_connections;
+    size_t in_flight_async;
+    uint64_t accepted_total;
+    uint64_t rejected_capacity_total;
+} capi_server_stats;
+
 CAPI_NODISCARD capi_server *capi_server_listen(capi_app *app, capi_server_options options);
 uint16_t capi_server_port(const capi_server *server);
 const char *capi_server_error(const capi_server *server);
+void capi_server_get_stats(const capi_server *server, capi_server_stats *stats);
 CAPI_NODISCARD int capi_server_run(capi_server *server);
 void capi_server_stop(capi_server *server);
 void capi_server_free(capi_server *server);

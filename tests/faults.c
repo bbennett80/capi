@@ -111,6 +111,21 @@ static void openapi_faults(void) {
         capi_app_free(app);
     }
 }
+static void cors_faults(void) {
+    fail_at = 0;
+    const char *origins[] = {"https://example.com"};
+    capi_cors_options opts = {.origins = origins, .norigins = 1};
+    capi_app *app = existing_routes(); allocation = 0;
+    CHECK(capi_cors_use(app, "/old", opts) == 0);
+    size_t baseline = allocation; capi_app_free(app);
+    for (size_t i = 1; i <= baseline; ++i) {
+        app = existing_routes(); allocation = 0; fail_at = i;
+        CHECK(capi_cors_use(app, "/old", opts) == -1);
+        fail_at = 0;
+        capi_result r = request_text(app, "GET /old/1 HTTP/1.1\r\nHost: x\r\n\r\n", 200); capi_result_free(&r);
+        capi_app_free(app);
+    }
+}
 int main(void) {
     capi_app *app = capi_app_new(); CHECK(app);
     CHECK(capi_route(app, CAPI_GET, "/", handle, NULL) == 0);
@@ -145,5 +160,6 @@ int main(void) {
     fail_at = 0; capi_app_free(app);
     atomic_router_faults();
     openapi_faults();
+    cors_faults();
     printf("allocation faults: %u checks passed\n", checks); return 0;
 }

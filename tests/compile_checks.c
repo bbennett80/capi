@@ -61,6 +61,14 @@ void compile_check(capi_app *app, capi_ctx *ctx) {
     capi_route_doc(app, CAPI_GET, "/", handler, NULL, NULL);
 #elif CHECK_CASE == 21
     capi_openapi_json(app, NULL);
+#elif CHECK_CASE == 22
+    capi_json_body(ctx, NULL);
+#elif CHECK_CASE == 23
+    capi_cors_use(app, "/", (capi_cors_options){0});
+#elif CHECK_CASE == 24
+    capi_static_mount(app, "/s", "/tmp", (capi_static_options){0});
+#elif CHECK_CASE == 25
+    capi_cookie(ctx, "sid", &out);
 #else
     (void)out; (void)number; (void)cursor; (void)res; (void)cleanup;
     if (capi_route(app, CAPI_GET, "/", handler, NULL)) return;

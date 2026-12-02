@@ -17,18 +17,20 @@ This document explains how `capi` 0.5.0 is structured under the hood: its source
 | File | Responsibility |
 | --- | --- |
 | `src/internal.h` | Shared private structs (`cp_buf`, `cp_arena`, `cp_node`, `cp_route`, `capi_app`, `capi_ctx`, `cp_reactor`) and internal prototypes |
-| `src/capi.c` | App creation/destruction, limits, `capi_use`, live-app freeze counter (`active_servers`), request pipeline (`advance`, `capi_next`), finalization, `capi_dispatch` |
+| `src/capi.c` | App creation/destruction, app-owned resource cleanup, limits, `capi_use`, live-app freeze counter (`active_servers`), request pipeline (`advance`, `capi_next`), finalization, `capi_dispatch` |
+| `src/cors.c` | Built-in CORS middleware (`capi_cors_use`) with preflight `OPTIONS` handling, `Vary: Origin`, and wildcard+credentials safety checks |
 | `src/buffer.c` | Growable `cp_buf` (512 B initial, doubling, `cp_buf_printf`, `cp_buf_shrink`), `capi_str` helpers, `cp_arena` bump allocator, LIFO `capi_defer` cleanup |
 | `src/trie.c` | Allocation-free `cp_route_validate`, segment trie insertion with OOM rollback, depth-first backtracking matcher, full trie deep-cloning for atomic router inclusion |
 | `src/router.c` | `capi_router` builder, prefix joining, conflict detection, nested snapshot inclusion, transactional trie swap into `capi_app` |
 | `src/http.c` | Zero-allocation strict HTTP/1.0 and HTTP/1.1 parser, incremental `\r\n\r\n` `scan_offset`, framing/header validation, `Connection` token parsing |
-| `src/input.c` | Percent-decoding query and URL-encoded form lookups (`capi_query`, `capi_form`), `capi_cursor` iterators (`capi_query_next`, `capi_form_next`), strict `int64_t` parsing |
-| `src/response.c` | Status/header/body writers, direct `capi_printf` formatting, per-thread cached RFC 7231 `Date`, header-only serialization (`cp_serialize_head`) and combined serialization (`cp_serialize`) |
-| `src/json.c` | RFC 3629 UTF-8 validation (`capi_utf8_valid`) and span-batched JSON string escaping (`capi_json_string`) |
+| `src/input.c` | Percent-decoding query/form/path lookups, RFC 6265 cookie parsing, `capi_cursor` iterators, strict `i64`/`u64`/`f64`/`bool` parsing |
+| `src/response.c` | Status/header/`Set-Cookie`/body writers, direct `capi_printf` formatting, per-thread cached RFC 7231 `Date`, header-only serialization (`cp_serialize_head`) and combined serialization (`cp_serialize`) |
+| `src/json.c` | RFC 3629 UTF-8 validation (`capi_utf8_valid`), JSON string escaping, arena-backed RFC 8259 JSON parser, and zero-allocation structured `capi_json_writer` |
 | `src/observe.c` | Error/outcome name tables, monotonic atomic `capi_request_id`, first-error-wins `cp_fail` / `capi_on_error`, exactly-once `capi_on_finish` |
 | `src/openapi.c` | Automatic OpenAPI 3.1.0 trie walker & JSON serializer, RFC 8259 JSON validator, deep-copied route/router metadata, and XSS-safe Swagger UI HTML handler |
 | `src/reactor.c` | Compile-time backend selection (`epoll`, 64-bit `kqueue`, `poll` / `CAPI_FORCE_POLL`), level-triggered read/write watch switching |
-| `src/server.c` | Nonblocking listener/accept loop, O(1) active/free connection slot tables, ABA-safe generation keys, vectored I/O (`sendmsg`/`writev`), optimistic writes, idle buffer shrinking, 50 ms timeout sweeps, wake pipe, lock-free MPSC `<capi_async.h>` completion queue |
+| `src/server.c` | Nonblocking listener/accept loop with peer IP capture and atomic server stats, O(1) active/free connection slot tables, ABA-safe generation keys, vectored I/O (`sendmsg`/`writev`), optimistic writes, idle buffer shrinking, 50 ms timeout sweeps, wake pipe, lock-free MPSC `<capi_async.h>` completion queue |
+| `src/static.c` | Hardened static file & directory serving (`openat` + `O_NOFOLLOW`, MIME detection, `ETag`/`Last-Modified`/`304`, single byte `Range`/`206`/`416`) |
 
 ### Optional Libraries (`extras/`)
 

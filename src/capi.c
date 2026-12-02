@@ -20,11 +20,42 @@ capi_app *capi_app_new(void) {
 
 void capi_app_free(capi_app *app) {
     if (!app) return;
+    while (app->resources) {
+        cp_app_resource *res = app->resources;
+        app->resources = res->next;
+        if (res->fn) res->fn(res->data);
+        free(res);
+    }
     cp_openapi_free(app->openapi);
     cp_free_node(&app->root, true);
     for (size_t i = 0; i < app->nmiddleware; ++i) free(app->middleware[i].prefix);
     free(app->middleware);
     free(app);
+}
+
+int cp_app_own(capi_app *app, void (*fn)(void *), void *data) {
+    if (!app || !fn) return -1;
+    cp_app_resource *res = malloc(sizeof(*res));
+    if (!res) return cp_app_error(app, "out of memory");
+    res->fn = fn;
+    res->data = data;
+    res->next = app->resources;
+    app->resources = res;
+    return 0;
+}
+
+void cp_app_disown(capi_app *app, void *data) {
+    if (!app) return;
+    cp_app_resource **slot = &app->resources;
+    while (*slot) {
+        if ((*slot)->data == data) {
+            cp_app_resource *victim = *slot;
+            *slot = victim->next;
+            free(victim);
+            return;
+        }
+        slot = &(*slot)->next;
+    }
 }
 
 bool cp_app_frozen(const capi_app *app) {
@@ -80,8 +111,23 @@ void *capi_data(const capi_ctx *ctx) { return ctx ? ctx->data : NULL; }
 void *capi_state(const capi_ctx *ctx) { return ctx ? ctx->state : NULL; }
 void capi_set_state(capi_ctx *ctx, void *state) { if (ctx) ctx->state = state; }
 capi_str capi_request_method(const capi_ctx *ctx) { return ctx ? ctx->method : (capi_str){NULL, 0}; }
+capi_str capi_target(const capi_ctx *ctx) { return ctx ? ctx->target : (capi_str){NULL, 0}; }
 capi_str capi_path(const capi_ctx *ctx) { return ctx ? ctx->path : (capi_str){NULL, 0}; }
+capi_str capi_query_raw(const capi_ctx *ctx) { return ctx ? ctx->query : (capi_str){NULL, 0}; }
 capi_str capi_body(const capi_ctx *ctx) { return ctx ? ctx->body : (capi_str){NULL, 0}; }
+capi_str capi_remote_addr(const capi_ctx *ctx) {
+    return (ctx && ctx->remote_addr_len) ? (capi_str){ctx->remote_addr, ctx->remote_addr_len} : (capi_str){NULL, 0};
+}
+capi_input_result capi_header_next(const capi_ctx *ctx, capi_cursor *cursor, capi_str *name, capi_str *value) {
+    if (name) *name = (capi_str){NULL, 0};
+    if (value) *value = (capi_str){NULL, 0};
+    if (!ctx || !cursor || !name || !value) return CAPI_INPUT_ARGUMENT;
+    if (cursor->offset >= ctx->nheaders) return CAPI_INPUT_MISSING;
+    *name = ctx->headers[cursor->offset].name;
+    *value = ctx->headers[cursor->offset].value;
+    ++cursor->offset;
+    return CAPI_INPUT_FOUND;
+}
 capi_str capi_header(const capi_ctx *ctx, const char *name) {
     if (!ctx || !name) return (capi_str){NULL, 0};
     size_t len = strlen(name);
@@ -153,13 +199,20 @@ void capi_next(capi_ctx *ctx) {
 
 int cp_request_begin(capi_ctx *request, capi_app *app, const char *data, size_t len,
                      cp_buf *body, size_t *consumed, size_t *scan_offset,
-                     capi_server *server, void *connection, uint64_t started_ms) {
+                     capi_server *server, void *connection, uint64_t started_ms,
+                     const char *remote_addr, size_t remote_addr_len) {
     *request = (capi_ctx){0};
     capi_ctx *ctx = request;
     ctx->app = app; ctx->output = body; ctx->status = 200;
     ctx->server = server; ctx->connection = connection;
     ctx->active = true;
     ctx->started_ms = started_ms ? started_ms : cp_now_ms();
+    if (remote_addr && remote_addr_len) {
+        size_t copy_len = remote_addr_len < sizeof(ctx->remote_addr) - 1 ? remote_addr_len : sizeof(ctx->remote_addr) - 1;
+        memcpy(ctx->remote_addr, remote_addr, copy_len);
+        ctx->remote_addr[copy_len] = '\0';
+        ctx->remote_addr_len = copy_len;
+    }
     body->len = 0;
     int parsed = cp_parse(ctx, data, len, consumed, scan_offset);
     if (!parsed) return 0;
@@ -255,7 +308,7 @@ int cp_request_finish_parts(capi_ctx *ctx, cp_buf *head, size_t *body_length, bo
 
 int cp_process(capi_app *app, const char *data, size_t len, cp_buf *body, cp_buf *wire, size_t *consumed, bool *close) {
     capi_ctx ctx;
-    int parsed = cp_request_begin(&ctx, app, data, len, body, consumed, NULL, NULL, NULL, 0);
+    int parsed = cp_request_begin(&ctx, app, data, len, body, consumed, NULL, NULL, NULL, 0, NULL, 0);
     if (!parsed) return 0;
     int result = cp_request_finish(&ctx, wire, close);
     cp_request_observe(&ctx, result < 0 ? CAPI_OUTCOME_ERROR : CAPI_OUTCOME_DISPATCHED, 0, wire->len);

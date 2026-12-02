@@ -47,6 +47,11 @@ typedef struct {
     capi_handler handler;
     void *data;
 } cp_middleware;
+typedef struct cp_app_resource {
+    void (*fn)(void *data);
+    void *data;
+    struct cp_app_resource *next;
+} cp_app_resource;
 struct capi_app {
     capi_limits limits;
     cp_node root;
@@ -62,6 +67,7 @@ struct capi_app {
     capi_finish_fn finish_handler;
     void *finish_data;
     cp_openapi *openapi;
+    cp_app_resource *resources;
 };
 struct capi_ctx {
     capi_app *app;
@@ -91,6 +97,8 @@ struct capi_ctx {
     size_t arena_reserved, arena_peak;
     capi_error error;
     char error_operation[64];
+    char remote_addr[48];
+    size_t remote_addr_len;
 };
 
 typedef struct { uint64_t key; bool read, write, error; } cp_event;
@@ -156,11 +164,14 @@ bool cp_reactor_uses_poll(void);
 /* capi.c */
 int cp_app_error(capi_app *app, const char *message);
 bool cp_app_frozen(const capi_app *app);
+int cp_app_own(capi_app *app, void (*fn)(void *), void *data);
+void cp_app_disown(capi_app *app, void *data);
 int cp_process(capi_app *app, const char *data, size_t len, cp_buf *body,
                cp_buf *wire, size_t *consumed, bool *close);
 int cp_request_begin(capi_ctx *ctx, capi_app *app, const char *data, size_t len,
                      cp_buf *body, size_t *consumed, size_t *scan_offset,
-                     capi_server *server, void *connection, uint64_t started_ms);
+                     capi_server *server, void *connection, uint64_t started_ms,
+                     const char *remote_addr, size_t remote_addr_len);
 int cp_request_finish(capi_ctx *ctx, cp_buf *wire, bool *close);
 int cp_request_finish_parts(capi_ctx *ctx, cp_buf *head, size_t *body_length, bool *close);
 void cp_request_dispose(capi_ctx *ctx);

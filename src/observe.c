@@ -65,6 +65,7 @@ void cp_request_observe(capi_ctx *ctx, capi_outcome outcome, size_t sent, size_t
     uint64_t now = cp_now_ms();
     capi_request_report report = {
         .id = ctx->id, .method = ctx->method, .path = ctx->path,
+        .remote_addr = capi_remote_addr(ctx),
         .status = ctx->response_ready ? ctx->status : 0, .outcome = outcome,
         .duration_ms = now >= ctx->started_ms ? now - ctx->started_ms : 0,
         .bytes_sent = sent, .response_bytes = ctx->response_ready ? response_bytes : 0, .arena_bytes = ctx->arena_peak,
