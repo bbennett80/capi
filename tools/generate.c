@@ -118,7 +118,7 @@ static void print_routes(const char *name) {
 int cli_routes(void) {
     char resources[MAX_RESOURCES][NAME_SIZE]; size_t count;
     if (load_manifest(resources, &count)) return 1;
-    puts("GET     /");
+    puts("GET     /\nGET     /docs\nGET     /openapi.json");
     for (size_t i = 0; i < count; ++i) print_routes(resources[i]);
     puts("\nGenerated resources only; inspect main.c for custom routes. HEAD/OPTIONS are automatic.");
     return 0;

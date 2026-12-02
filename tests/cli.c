@@ -1,4 +1,5 @@
 #include "support.h"
+#include "capi_openapi.h"
 #include "resources/posts.h"
 #include "resources/flags.h"
 #include "resources/keywords.h"
@@ -106,6 +107,15 @@ int main(int argc, char **argv) {
     CHECK(capi_include_router(app, "/api/v1/posts", mounted) == 0);
     capi_router_free(mounted);
     r = call(app, "GET", "/api/v1/posts", NULL, 200); CHECK(body_contains(&r, "Third")); capi_result_free(&r);
+    /* Generated resources populate OpenAPI 3.1.0 + Swagger UI automatically. */
+    CHECK(capi_openapi_enable(app, (capi_openapi_options){.title = "CLI Test API"}) == 0);
+    r = call(app, "GET", "/openapi.json", NULL, 200);
+    CHECK(body_contains(&r, "\"/posts\"") && body_contains(&r, "\"/posts/{id}\"") && body_contains(&r, "\"tags\":[\"posts\"]"));
+    CHECK(body_contains(&r, "\"application/x-www-form-urlencoded\"") && body_contains(&r, "\"published\":{\"type\":\"boolean\""));
+    capi_result_free(&r);
+    r = call(app, "GET", "/docs", NULL, 200);
+    CHECK(body_contains(&r, "SwaggerUIBundle") && body_contains(&r, "CLI Test API - Swagger UI"));
+    capi_result_free(&r);
     capi_app_free(app); CHECK(sqlite3_close(db) == SQLITE_OK);
     CHECK(capi_sqlite_open(argv[1], &db) == SQLITE_OK); app = setup(db);
     CHECK(scalar(db, "SELECT count(*) FROM posts") == 2);

@@ -7,6 +7,7 @@ static void free_route(cp_route *r) {
     if (!r) return;
     for (size_t i = 0; i < r->nparams; ++i) free(r->names[i]);
     free(r->middleware);
+    cp_route_doc_free(r->doc);
     free(r);
 }
 
@@ -37,6 +38,10 @@ static cp_route *clone_route(const cp_route *source) {
         if (!copy->middleware) goto fail;
         memcpy(copy->middleware, source->middleware, source->nmiddleware * sizeof(*copy->middleware));
         copy->nmiddleware = source->nmiddleware;
+    }
+    if (source->doc) {
+        copy->doc = cp_route_doc_clone(source->doc);
+        if (!copy->doc) goto fail;
     }
     return copy;
 fail:
@@ -113,13 +118,18 @@ int cp_route_validate(capi_method method, const char *path, capi_handler handler
 }
 
 int cp_route_register(capi_app *app, capi_method method, const char *path, capi_handler handler,
-                      void *data, const cp_binding *middleware, size_t nmiddleware) {
+                      void *data, const cp_binding *middleware, size_t nmiddleware,
+                      const cp_route_doc *doc) {
     if (!app || cp_app_frozen(app)) return -1;
     if (cp_route_validate(method, path, handler, app->error, sizeof(app->error))) return -1;
     cp_route *route = calloc(1, sizeof(*route));
     if (!route) return cp_app_error(app, "out of memory");
     route->handler = handler;
     route->data = data;
+    if (doc) {
+        route->doc = cp_route_doc_clone(doc);
+        if (!route->doc) goto nomem;
+    }
     if (nmiddleware) {
         route->middleware = malloc(nmiddleware * sizeof(*route->middleware));
         if (!route->middleware) goto nomem;

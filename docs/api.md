@@ -3,6 +3,7 @@
 The dependency-free core public API lives in [`include/capi.h`](../include/capi.h). Include `<capi.h>` and link `capi::capi` (CMake) or `-lcapi` (`pkg-config --cflags --libs capi`).
 
 Related guides:
+- [OpenAPI 3.1 & Swagger UI](openapi.md) — automatic `/openapi.json` schema generation, `/docs` interactive Swagger UI, and `capi_route_doc`
 - [Reusable Routers](routers.md) — `capi_router` groups, nested prefixes, and scoped middleware
 - [Reliability, Errors & Observability](reliability.md) — `capi_on_error`, `capi_on_finish`, error codes, and arena budgets
 - [HTTP Behavior & Operations](http.md) — framing rules, timeouts, deployment, and security

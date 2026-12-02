@@ -1,4 +1,5 @@
 #include "capi.h"
+#include "capi_openapi.h"
 #include "capi_template.h"
 #ifdef CHECK_WORKERS
 #include "capi_workers.h"
@@ -54,9 +55,16 @@ void compile_check(capi_app *app, capi_ctx *ctx) {
     capi_sqlite_use(ctx, NULL);
 #elif CHECK_CASE == 18
     capi_sqlite_copy_blob(ctx, NULL, 0, &out);
+#elif CHECK_CASE == 19
+    capi_openapi_enable(app, (capi_openapi_options){0});
+#elif CHECK_CASE == 20
+    capi_route_doc(app, CAPI_GET, "/", handler, NULL, NULL);
+#elif CHECK_CASE == 21
+    capi_openapi_json(app, NULL);
 #else
     (void)out; (void)number; (void)cursor; (void)res; (void)cleanup;
     if (capi_route(app, CAPI_GET, "/", handler, NULL)) return;
+    if (capi_openapi_enable(app, (capi_openapi_options){0})) return;
     capi_printf(ctx, "%d %s", 42, "checked");
 #ifdef CHECK_WORKERS
     capi_work_result result = capi_work_submit(ctx, NULL, work, done, NULL);

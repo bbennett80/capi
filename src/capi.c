@@ -20,6 +20,7 @@ capi_app *capi_app_new(void) {
 
 void capi_app_free(capi_app *app) {
     if (!app) return;
+    cp_openapi_free(app->openapi);
     cp_free_node(&app->root, true);
     for (size_t i = 0; i < app->nmiddleware; ++i) free(app->middleware[i].prefix);
     free(app->middleware);
@@ -49,7 +50,7 @@ int capi_app_limits(capi_app *app, capi_limits limits) {
 }
 
 int capi_route(capi_app *app, capi_method method, const char *path, capi_handler handler, void *data) {
-    return cp_route_register(app, method, path, handler, data, NULL, 0);
+    return cp_route_register(app, method, path, handler, data, NULL, 0, NULL);
 }
 
 int capi_use(capi_app *app, const char *prefix, capi_handler handler, void *data) {

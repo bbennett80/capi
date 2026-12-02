@@ -1,5 +1,6 @@
 /* Generated once by capi. Edit this controller freely. */
 #include "@RESOURCE@.h"
+#include <capi_openapi.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
@@ -198,15 +199,81 @@ static void destroy_action(capi_ctx *ctx) {
     if (rc != SQLITE_OK) { database_error(ctx, db, rc); return; }
     capi_status(ctx, 204);
 }
+static capi_schema_type field_schema_type(field_kind kind) {
+    if (kind == INTEGER) return CAPI_SCHEMA_INTEGER;
+    if (kind == BOOLEAN) return CAPI_SCHEMA_BOOLEAN;
+    return CAPI_SCHEMA_STRING;
+}
 capi_router *resource_@RESOURCE@_router(sqlite3 *db) {
     capi_router *router = capi_router_new();
     if (!router) return NULL;
-    if (capi_router_route(router, CAPI_GET, "", index_action, db) ||
-        capi_router_route(router, CAPI_GET, "/:id", show_action, db) ||
-        capi_router_route(router, CAPI_POST, "", create_action, db) ||
-        capi_router_route(router, CAPI_PUT, "/:id", update_action, db) ||
-        capi_router_route(router, CAPI_PATCH, "/:id", update_action, db) ||
-        capi_router_route(router, CAPI_DELETE, "/:id", destroy_action, db)) {
+    capi_openapi_field item_fields[FIELD_COUNT + 1] = {0};
+    capi_openapi_field create_fields[FIELD_COUNT] = {0};
+    capi_openapi_field patch_fields[FIELD_COUNT] = {0};
+    item_fields[0] = (capi_openapi_field){.name = "id", .type = CAPI_SCHEMA_INTEGER, .format = "int64", .required = true};
+    for (int i = 0; i < FIELD_COUNT; ++i) {
+        capi_schema_type t = field_schema_type(fields[i].kind);
+        size_t min_len = fields[i].kind == STRING ? 1 : 0;
+        size_t max_len = (fields[i].kind == STRING || fields[i].kind == TEXT) ? fields[i].maximum : 0;
+        const char *fmt = fields[i].kind == INTEGER ? "int64" : NULL;
+        item_fields[i + 1] = (capi_openapi_field){.name = fields[i].name, .type = t, .format = fmt, .required = true, .min_length = min_len, .max_length = max_len};
+        create_fields[i] = (capi_openapi_field){.name = fields[i].name, .type = t, .format = fmt, .required = true, .min_length = min_len, .max_length = max_len};
+        patch_fields[i] = (capi_openapi_field){.name = fields[i].name, .type = t, .format = fmt, .required = false, .min_length = min_len, .max_length = max_len};
+    }
+    const capi_openapi_param list_params[] = {
+        {.name = "limit", .in = CAPI_PARAM_QUERY, .type = CAPI_SCHEMA_INTEGER, .description = "Page size (1-100)", .has_minimum = true, .minimum = 1, .has_maximum = true, .maximum = 100},
+        {.name = "offset", .in = CAPI_PARAM_QUERY, .type = CAPI_SCHEMA_INTEGER, .description = "Zero-based row offset", .has_minimum = true, .minimum = 0},
+    };
+    const capi_openapi_param id_param[] = {
+        {.name = "id", .in = CAPI_PARAM_PATH, .type = CAPI_SCHEMA_INTEGER, .format = "int64", .required = true, .has_minimum = true, .minimum = 1},
+    };
+    const capi_openapi_body full_body = {.content_type = "application/x-www-form-urlencoded", .fields = create_fields, .nfields = FIELD_COUNT, .required = true};
+    const capi_openapi_body partial_body = {.content_type = "application/x-www-form-urlencoded", .fields = patch_fields, .nfields = FIELD_COUNT, .required = true};
+    const capi_openapi_response list_resps[] = {
+        {.status = 200, .description = "List of @RESOURCE@", .fields = item_fields, .nfields = FIELD_COUNT + 1, .is_array = true},
+        {.status = 400, .description = "Invalid pagination parameters"},
+    };
+    const capi_openapi_response show_resps[] = {
+        {.status = 200, .description = "Matching record", .fields = item_fields, .nfields = FIELD_COUNT + 1},
+        {.status = 400, .description = "Invalid ID"},
+        {.status = 404, .description = "Resource not found"},
+    };
+    const capi_openapi_response create_resps[] = {
+        {.status = 201, .description = "Created record", .fields = item_fields, .nfields = FIELD_COUNT + 1},
+        {.status = 400, .description = "Malformed form encoding"},
+        {.status = 409, .description = "Database constraint conflict"},
+        {.status = 415, .description = "Unsupported Content-Type"},
+        {.status = 422, .description = "Invalid or missing field"},
+        {.status = 503, .description = "Database busy"},
+    };
+    const capi_openapi_response update_resps[] = {
+        {.status = 200, .description = "Updated record", .fields = item_fields, .nfields = FIELD_COUNT + 1},
+        {.status = 400, .description = "Invalid ID or malformed form"},
+        {.status = 404, .description = "Resource not found"},
+        {.status = 409, .description = "Database constraint conflict"},
+        {.status = 415, .description = "Unsupported Content-Type"},
+        {.status = 422, .description = "Invalid or missing field"},
+        {.status = 503, .description = "Database busy"},
+    };
+    const capi_openapi_response delete_resps[] = {
+        {.status = 204, .description = "Deleted"},
+        {.status = 400, .description = "Invalid ID"},
+        {.status = 404, .description = "Resource not found"},
+        {.status = 503, .description = "Database busy"},
+    };
+    const capi_openapi_op op_list = {.summary = "List @RESOURCE@", .params = list_params, .nparams = CAPI_OPENAPI_COUNT(list_params), .responses = list_resps, .nresponses = CAPI_OPENAPI_COUNT(list_resps)};
+    const capi_openapi_op op_show = {.summary = "Get @RESOURCE@ item", .params = id_param, .nparams = 1, .responses = show_resps, .nresponses = CAPI_OPENAPI_COUNT(show_resps)};
+    const capi_openapi_op op_create = {.summary = "Create @RESOURCE@ item", .request_body = &full_body, .responses = create_resps, .nresponses = CAPI_OPENAPI_COUNT(create_resps)};
+    const capi_openapi_op op_put = {.summary = "Replace @RESOURCE@ item", .params = id_param, .nparams = 1, .request_body = &full_body, .responses = update_resps, .nresponses = CAPI_OPENAPI_COUNT(update_resps)};
+    const capi_openapi_op op_patch = {.summary = "Update @RESOURCE@ item", .params = id_param, .nparams = 1, .request_body = &partial_body, .responses = update_resps, .nresponses = CAPI_OPENAPI_COUNT(update_resps)};
+    const capi_openapi_op op_delete = {.summary = "Delete @RESOURCE@ item", .params = id_param, .nparams = 1, .responses = delete_resps, .nresponses = CAPI_OPENAPI_COUNT(delete_resps)};
+    if (capi_router_tag(router, "@RESOURCE@") ||
+        capi_router_route_doc(router, CAPI_GET, "", index_action, db, &op_list) ||
+        capi_router_route_doc(router, CAPI_GET, "/:id", show_action, db, &op_show) ||
+        capi_router_route_doc(router, CAPI_POST, "", create_action, db, &op_create) ||
+        capi_router_route_doc(router, CAPI_PUT, "/:id", update_action, db, &op_put) ||
+        capi_router_route_doc(router, CAPI_PATCH, "/:id", update_action, db, &op_patch) ||
+        capi_router_route_doc(router, CAPI_DELETE, "/:id", destroy_action, db, &op_delete)) {
         capi_router_free(router);
         return NULL;
     }

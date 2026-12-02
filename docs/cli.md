@@ -52,6 +52,8 @@ cmake --build build -j
 ./build/app
 ```
 
+Open http://127.0.0.1:8080/ for the hello endpoint, or open **http://127.0.0.1:8080/docs** for interactive **Swagger UI** backed by **http://127.0.0.1:8080/openapi.json**. Every generated CRUD resource automatically tags its routes and documents its path/query parameters, URL-encoded form fields, and response schemas. See the [OpenAPI & Swagger UI guide](openapi.md#cli-sqlite-crud-integration).
+
 Launch options for `./build/app`:
 - `./build/app [database_path] [port]` (defaults: `app.db`, port `8080`; port `0` selects an ephemeral port).
 - Stop gracefully with `Ctrl+C`.
@@ -138,7 +140,7 @@ Error statuses produced by generated controllers and starter middleware:
 
 The starter middleware in `main.c` also sets `X-Content-Type-Options: nosniff` and `Cache-Control: no-store` on every response.
 
-`capi routes` prints `GET /` plus the 6 generated routes for every resource in `.capi/resources`. Hand-written routes in `main.c` are not introspected; `HEAD` and `OPTIONS` are handled automatically by capi.
+`capi routes` prints `GET /`, `GET /docs`, `GET /openapi.json`, and the 6 generated routes for every resource in `.capi/resources`. Hand-written routes in `main.c` are not introspected; `HEAD` and `OPTIONS` are handled automatically by capi.
 
 ---
 

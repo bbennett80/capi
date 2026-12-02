@@ -228,6 +228,8 @@ static int mount_v1_posts(capi_app *app, sqlite3 *db, void *auth_cfg) {
 
 > Note: `resource_<name>_router(db)` builds only the HTTP routes and does not run the `CREATE TABLE IF NOT EXISTS` / `PRAGMA table_info` schema bootstrap that `resource_<name>_register(app, db)` executes. Run your schema initialization before mounting the router directly.
 
+For automatic OpenAPI 3.1 documentation and interactive Swagger UI on router groups, `<capi_openapi.h>` also provides `capi_router_route_doc`, `capi_router_tag`, and `capi_router_security` (which snapshot and merge tags/security schemes atomically across nested includes). See the [OpenAPI & Swagger UI guide](openapi.md#routers-tags-and-swagger-ui-authorize-security).
+
 ## Complete Multi-File Example
 
 See [`examples/routers/`](../examples/routers/README.md) (`users.h`, `users.c`, `main.c`) for a working multi-file module mounted under both `/api/v1` and `/api/latest` alongside an unauthenticated `/health` endpoint:

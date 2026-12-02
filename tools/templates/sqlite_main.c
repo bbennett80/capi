@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include <capi.h>
+#include <capi_openapi.h>
 #include <capi_sqlite.h>
 #include "resources.h"
 #include <errno.h>
@@ -45,13 +46,14 @@ int main(int argc, char **argv) {
     if (!app) goto fail;
     char origin[128] = "";
     if (capi_use(app, "/", policy, origin) ||
-        capi_route(app, CAPI_GET, "/", hello, NULL) || app_resources_register(app, db)) goto fail;
+        capi_route(app, CAPI_GET, "/", hello, NULL) || app_resources_register(app, db) ||
+        capi_openapi_enable(app, (capi_openapi_options){.title = "capi SQLite API", .version = "0.1.0"})) goto fail;
     capi_server *server = capi_server_listen(app, (capi_server_options){.port = (uint16_t)port});
     if (!server) goto fail;
     snprintf(origin, sizeof(origin), "http://127.0.0.1:%u", (unsigned)capi_server_port(server));
     atomic_store_explicit(&active_server, server, memory_order_release);
     install_signals(stop);
-    printf("Listening on %s\n", origin); fflush(stdout);
+    printf("Listening on %s (docs: %s/docs)\n", origin, origin); fflush(stdout);
     int result = capi_server_run(server);
     install_signals(SIG_DFL);
     atomic_store_explicit(&active_server, NULL, memory_order_release);

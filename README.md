@@ -74,6 +74,10 @@ cc -std=c11 -O2 -Iinclude src/*.c examples/hello.c -o hello
   sections, loops, and partials. A bounded worker pool keeps blocking work off
   the event loop and resumes responses there. Core-only applications link none
   of these libraries.
+- **Automatic OpenAPI 3.1 & Swagger UI.** Include `<capi_openapi.h>` and call
+  `capi_openapi_enable` to automatically discover routes from the trie, serve
+  `/openapi.json`, and launch interactive Swagger UI at `/docs`, with optional
+  FastAPI-style metadata, router tags, and security schemes.
 - **Tests without sockets.** `capi_dispatch` runs the real parser, router,
   middleware, and serializer against an in-memory HTTP request.
 - **A complete development path.** CMake and pkg-config installation,
@@ -317,6 +321,7 @@ Start at the [documentation index](docs/README.md), or jump directly to a guide:
 - [Getting started & integration](docs/getting-started.md)
 - [Architecture & internals](docs/architecture.md)
 - [Core API reference & cookbook](docs/api.md)
+- [OpenAPI 3.1 & interactive Swagger UI](docs/openapi.md)
 - [Reusable routers & route modules](docs/routers.md)
 - [SQLite integration](docs/sqlite.md)
 - [Compiled HTML templates](docs/templates.md)

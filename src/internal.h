@@ -1,11 +1,15 @@
 #ifndef CAPI_INTERNAL_H
 #define CAPI_INTERNAL_H
 #include "capi_async.h"
+#include "capi_openapi.h"
 #include <stdalign.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 
 enum { CP_BUF_OK = 0, CP_BUF_OOM = -1, CP_BUF_LIMIT = -2 };
+
+typedef struct cp_route_doc cp_route_doc;
+typedef struct cp_openapi cp_openapi;
 
 typedef struct { char *data; size_t len, cap; } cp_buf;
 typedef struct { capi_str name, value; } cp_header;
@@ -29,6 +33,7 @@ typedef struct cp_route {
     size_t nparams;
     cp_binding *middleware;
     size_t nmiddleware;
+    cp_route_doc *doc;
 } cp_route;
 typedef struct cp_node {
     char *literal;
@@ -56,6 +61,7 @@ struct capi_app {
     void *error_data;
     capi_finish_fn finish_handler;
     void *finish_data;
+    cp_openapi *openapi;
 };
 struct capi_ctx {
     capi_app *app;
@@ -113,10 +119,19 @@ void cp_free_node(cp_node *node, bool root);
 capi_app *cp_clone_app_routes(const capi_app *app);
 int cp_route_validate(capi_method method, const char *path, capi_handler handler, char *error, size_t error_cap);
 int cp_route_register(capi_app *app, capi_method method, const char *path, capi_handler handler,
-                      void *data, const cp_binding *middleware, size_t nmiddleware);
+                      void *data, const cp_binding *middleware, size_t nmiddleware,
+                      const cp_route_doc *doc);
 bool cp_node_terminal(const cp_node *node);
 cp_node *cp_route_match(cp_node *node, const char *p, size_t len, bool segment,
                         capi_str captures[CAPI_MAX_PARAMS], size_t n);
+
+/* openapi.c */
+cp_route_doc *cp_route_doc_copy(const capi_openapi_op *op, char *error, size_t error_cap);
+cp_route_doc *cp_route_doc_clone(const cp_route_doc *src);
+cp_route_doc *cp_route_doc_merge_router(const cp_route_doc *src, const char *const *tags,
+                                        size_t ntags, const char *security_scheme);
+void cp_route_doc_free(cp_route_doc *doc);
+void cp_openapi_free(cp_openapi *openapi);
 
 /* response.c */
 const char *cp_reason(int status);

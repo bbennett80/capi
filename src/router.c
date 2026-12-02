@@ -3,7 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { MAX_ROUTER_ROUTES = 4096, MAX_ROUTER_MIDDLEWARE = 128 };
+enum { MAX_ROUTER_ROUTES = 4096, MAX_ROUTER_MIDDLEWARE = 128, MAX_ROUTER_TAGS = 16 };
 typedef struct router_route {
     struct router_route *next;
     char *path;
@@ -12,12 +12,16 @@ typedef struct router_route {
     void *data;
     cp_binding *middleware; /* snapshot of included inner groups */
     size_t nmiddleware;
+    cp_route_doc *doc;
 } router_route;
 struct capi_router {
     router_route *first, *last;
     size_t nroutes;
     cp_binding middleware[MAX_ROUTER_MIDDLEWARE];
     size_t nmiddleware;
+    char *tags[MAX_ROUTER_TAGS];
+    size_t ntags;
+    char *security_scheme;
     char error[160];
 };
 static int fail(char error[160], const char *message) {
@@ -27,11 +31,16 @@ capi_router *capi_router_new(void) { return calloc(1, sizeof(capi_router)); }
 static void free_routes(router_route *route) {
     while (route) {
         router_route *next = route->next;
-        free(route->path); free(route->middleware); free(route); route = next;
+        free(route->path); free(route->middleware); cp_route_doc_free(route->doc);
+        free(route); route = next;
     }
 }
 void capi_router_free(capi_router *router) {
-    if (router) { free_routes(router->first); free(router); }
+    if (!router) return;
+    free_routes(router->first);
+    for (size_t i = 0; i < router->ntags; ++i) free(router->tags[i]);
+    free(router->security_scheme);
+    free(router);
 }
 const char *capi_router_error(const capi_router *router) { return router ? router->error : "null router"; }
 
@@ -100,12 +109,22 @@ static void append(capi_router *router, router_route *route) {
     router->last = route; ++router->nroutes;
 }
 int capi_router_route(capi_router *router, capi_method method, const char *path, capi_handler handler, void *data) {
+    return capi_router_route_doc(router, method, path, handler, data, NULL);
+}
+int capi_router_route_doc(capi_router *router, capi_method method, const char *path,
+                          capi_handler handler, void *data, const capi_openapi_op *doc) {
     if (!router) return -1;
     if (validate(router->error, method, path, handler)) return -1;
     if (router->nroutes == MAX_ROUTER_ROUTES) return fail(router->error, "router route limit exceeded (4096)");
     if (conflict(router, method, path)) return fail(router->error, "duplicate route shape and method in router");
+    cp_route_doc *copied_doc = NULL;
+    if (doc) {
+        copied_doc = cp_route_doc_copy(doc, router->error, sizeof(router->error));
+        if (!copied_doc) return -1;
+    }
     router_route *r = copy_entry(router->error, path, method, handler, data, NULL, 0);
-    if (!r) return -1;
+    if (!r) { cp_route_doc_free(copied_doc); return -1; }
+    r->doc = copied_doc;
     append(router, r); return 0;
 }
 int capi_router_use(capi_router *router, capi_handler handler, void *data) {
@@ -116,6 +135,29 @@ int capi_router_use(capi_router *router, capi_handler handler, void *data) {
         if (r->nmiddleware + router->nmiddleware >= MAX_ROUTER_MIDDLEWARE)
             return fail(router->error, "combined router middleware limit exceeded (128)");
     router->middleware[router->nmiddleware++] = (cp_binding){handler, data}; return 0;
+}
+int capi_router_tag(capi_router *router, const char *tag) {
+    if (!router) return -1;
+    if (!tag || !*tag || !capi_utf8_valid(capi_str_from(tag)))
+        return fail(router->error, "router tag must be a non-empty valid UTF-8 string");
+    for (size_t i = 0; i < router->ntags; ++i)
+        if (!strcmp(router->tags[i], tag)) return 0;
+    if (router->ntags == MAX_ROUTER_TAGS)
+        return fail(router->error, "router tag limit exceeded (16)");
+    char *copy = cp_copystr(tag, strlen(tag));
+    if (!copy) return fail(router->error, "out of memory");
+    router->tags[router->ntags++] = copy;
+    return 0;
+}
+int capi_router_security(capi_router *router, const char *scheme) {
+    if (!router) return -1;
+    if (!scheme || !*scheme || !capi_utf8_valid(capi_str_from(scheme)))
+        return fail(router->error, "router security scheme must be a non-empty valid UTF-8 string");
+    char *copy = cp_copystr(scheme, strlen(scheme));
+    if (!copy) return fail(router->error, "out of memory");
+    free(router->security_scheme);
+    router->security_scheme = copy;
+    return 0;
 }
 int capi_router_include(capi_router *parent, const char *prefix, const capi_router *child) {
     if (!parent) return -1;
@@ -137,9 +179,16 @@ int capi_router_include(capi_router *parent, const char *prefix, const capi_rout
         if (conflict(parent, r->method, path) || conflict(&pending, r->method, path)) {
             fail(parent->error, "duplicate route shape and method in router include"); free(path); goto error;
         }
+        cp_route_doc *merged_doc = NULL;
+        if (r->doc || child->ntags || child->security_scheme) {
+            merged_doc = cp_route_doc_merge_router(r->doc, (const char *const *)child->tags,
+                                                   child->ntags, child->security_scheme);
+            if (!merged_doc) { free(path); fail(parent->error, "out of memory"); goto error; }
+        }
         router_route *copy = copy_entry(parent->error, path, r->method, r->handler, r->data, chain, n);
         free(path);
-        if (!copy) goto error;
+        if (!copy) { cp_route_doc_free(merged_doc); goto error; }
+        copy->doc = merged_doc;
         append(&pending, copy);
     }
     if (pending.first) {
@@ -164,7 +213,15 @@ int capi_include_router(capi_app *app, const char *prefix, const capi_router *ro
         if (r->nmiddleware) memcpy(chain + router->nmiddleware, r->middleware, r->nmiddleware * sizeof(*chain));
         char *path = join(app->error, prefix, r->path);
         if (!path) goto error;
-        int rc = cp_route_register(pending, r->method, *path ? path : "/", r->handler, r->data, chain, router->nmiddleware + r->nmiddleware);
+        cp_route_doc *merged_doc = NULL;
+        if (r->doc || router->ntags || router->security_scheme) {
+            merged_doc = cp_route_doc_merge_router(r->doc, (const char *const *)router->tags,
+                                                   router->ntags, router->security_scheme);
+            if (!merged_doc) { free(path); fail(app->error, "out of memory"); goto error; }
+        }
+        int rc = cp_route_register(pending, r->method, *path ? path : "/", r->handler, r->data,
+                                   chain, router->nmiddleware + r->nmiddleware, merged_doc);
+        cp_route_doc_free(merged_doc);
         free(path);
         if (rc) { fail(app->error, capi_app_error(pending)); goto error; }
     }
