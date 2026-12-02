@@ -1,43 +1,76 @@
-# Performance
+# Performance & Benchmarking
 
-capi's fast path is deliberately direct: parse views over buffered input,
-walk a segment trie, invoke the middleware/handler chain, serialize a response,
-and drain it through the reactor. Static response bodies are copied into
-reusable connection buffers. Route matching and request parsing do not allocate.
-Response headers and explicit request allocations use a request-scoped arena.
+`capi`'s fast path is designed to minimize allocations, copies, and syscalls per request while preserving strict HTTP/1 framing and bounded memory.
 
-Linux uses epoll, macOS/BSD use kqueue, and the poll backend is available with
-`-DCAPI_FORCE_POLL=ON`. Kernel-backed backends wait on ready descriptors instead
-of scanning every connection for readiness. Timeout maintenance scans the
-connection table at roughly 50 ms intervals, rather than on every request.
+## Hot-Path Architecture (0.5.0)
 
-## Reproduce a measurement
+- **Zero-allocation request parsing & routing:** HTTP parsing produces `capi_str` views over the reusable connection input buffer; route lookup walks the pre-built segment trie with zero heap allocation.
+- **Incremental header scanning:** `src/http.c` tracks `scan_offset` across fragmented TCP reads, eliminating $O(N^2)$ rescanning for `\r\n\r\n`.
+- **Vectored I/O & optimistic writes:** Response headers serialize into a small `head` buffer while the response body remains in `body`, avoiding a full-body copy. `sendmsg(..., MSG_NOSIGNAL)` or `writev` transmits both buffers together, and an optimistic nonblocking write attempts immediate completion before arming `WRITE` readiness in `epoll`/`kqueue`.
+- **Cached RFC 7231 `Date`:** Formatted into a `_Thread_local` cache at most once per wall-clock second.
+- **Direct `capi_printf`:** Formats straight into the response buffer without allocating from the request arena.
+- **$O(\text{active})$ connection tracking & idle shrinking:** Active sockets live in a dense slot array for $O(\text{active})$ 50 ms timeout sweeps. Oversized keep-alive buffers (> 64 KiB input/body or > 16 KiB head) shrink automatically when returning to idle.
+- **Pre-allocated worker job slots:** `capi::workers` pre-allocates job slots up front so `capi_work_submit` avoids per-job heap allocations inside the pool.
+- **Kernel-backed reactors:** Linux uses `epoll`, 64-bit macOS/BSD uses `kqueue` (with batched filter updates), and `-DCAPI_FORCE_POLL=ON` forces the portable `poll` backend for testing and comparison.
 
-For a full repeated matrix, open the [HTML performance notebook](benchmarks/2026-11-11/index.html).
-Its [raw CSV](benchmarks/2026-11-11/results.csv) contains every measured run,
-and the [environment record](benchmarks/2026-11-11/environment.txt) captures
-the machine, compiler, core revision, SQLite version, and benchmark source hashes.
+---
 
-To reproduce the report from the repository root:
+## Single-Endpoint Load Generator (`capi_bench`)
+
+`tools/bench.c` builds `capi_bench`, a nonblocking `poll`-based HTTP/1.1 keep-alive load generator with one in-flight request per connection:
 
 ```sh
-./tools/measure.sh docs/benchmarks/my-machine
-open docs/benchmarks/my-machine/index.html # macOS; otherwise open in a browser
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+./build/capi_hello 8080
+
+# In a second terminal:
+./build/capi_bench 127.0.0.1 8080 1 10000
+./build/capi_bench 127.0.0.1 8080 64 100000
+./build/capi_bench ::1 8080 64 100000 / --csv
 ```
 
-This builds two Release configurations (native reactor and forced poll), starts
-an isolated server on an OS-assigned loopback port, and runs six workloads at
-1, 8, 32, 64, and 256 persistent connections. Three rounds produce 180 measured
-runs of 100,000 requests each, with 5,000 warmup requests before every run.
-The second round reverses workload/concurrency order; backends run sequentially.
-The script stops its own server and generates a self-contained HTML/CSS/SVG page
-using C tooling. SQLite development headers, CMake, a C11 compiler, and a POSIX
-shell are required. Allow several minutes and avoid competing CPU work.
+### Usage & Capabilities
 
-For a quicker smoke check, set `CAPI_PERF_REQUESTS=1000` before the command;
-the CSV and page reflect the actual request count. The generator refuses an
-incomplete or duplicate matrix. To regenerate only the HTML after editing its
-presentation:
+```text
+capi_bench <host> <port> <connections> <requests> [path] [--csv]
+```
+
+- **Host & protocol:** Resolves IPv4, IPv6, and hostnames via `getaddrinfo(..., AF_UNSPEC, SOCK_STREAM, AI_NUMERICSERV)`. Uses `TCP_NODELAY`, HTTP/1.1 keep-alive, and validates `HTTP/1.1 200 ` + exact `Content-Length` on every response.
+- **Dynamic response buffers:** Each connection starts with a `4 KiB` buffer and grows dynamically up to `64 KiB` (maximum `65,535` wire bytes).
+- **Bounds:** `port` `1..65535`, `connections` `1..4096`, `requests` `1..10,000,000`, `connections <= requests`, `path` starting with `/` (max 2048 bytes, no control bytes/spaces), 5-second stall timeout. `[path]` and `[--csv]` are position-independent after `<requests>`.
+- **Output:** Human-readable throughput + sorted exact `p50` / `p95` / `p99` end-to-end latency (excluding connect setup), or `--csv` emitting `connections,requests,seconds,rps,p50_ms,p95_ms,p99_ms,wire_bytes`.
+
+---
+
+## Reproducible Multi-Workload Benchmark Matrix (`tools/measure.sh`)
+
+For a full repeated matrix across both the native reactor (`epoll`/`kqueue`) and forced `poll`:
+
+```sh
+# Full matrix (180 runs × 100,000 requests = 18M requests):
+./tools/measure.sh docs/benchmarks/my-machine
+open docs/benchmarks/my-machine/index.html   # macOS; or open in any browser
+
+# Fast smoke run (CAPI_PERF_REQUESTS accepts 256..10000000):
+CAPI_PERF_REQUESTS=1000 ./tools/measure.sh docs/benchmarks/smoke
+```
+
+If `[destination]` is omitted, `tools/measure.sh` writes to `docs/benchmarks/YYYY-MM-DD`.
+
+### What `measure.sh` Tests (`tools/perf_server.c`)
+`capi_perf_server` binds an ephemeral loopback port, seeds an in-memory SQLite table with 1,000 rows, and exposes **six workloads** tested at `1, 8, 32, 64, 256` persistent connections × `3` rounds (round 2 reverses workload and concurrency order), with `5,000` warmup requests before every measured run:
+
+| Workload | Route | Description |
+| --- | --- | --- |
+| `text` | `GET /text` | 17-byte `text/plain` response |
+| `json` | `GET /json` | Static JSON status object |
+| `route` | `GET /users/42?name=Ada%20Lovelace` | Parameterized route + `/users` middleware + `capi_param_i64` + `capi_query` + `capi_json_string` |
+| `bulk` | `GET /bulk` | 16 KiB `application/octet-stream` body |
+| `template` | `GET /template` | Precompiled HTML template rendering 10 escaped items |
+| `sqlite` | `GET /sqlite` | 10-row in-memory SQLite `SELECT` + `capi_sqlite_copy_text` + JSON serialization |
+
+The script records machine/compiler/SHA-256 metadata in `environment.txt`, raw measurements in `results.csv`, and runs `capi_perf_report` to generate a self-contained HTML/CSS/SVG notebook:
 
 ```sh
 ./build-perf-native/capi_perf_report \
@@ -46,41 +79,14 @@ presentation:
   docs/benchmarks/2026-11-11/index.html
 ```
 
-The fixture measures plain text, static JSON, a parameterized route plus query
-decoding/middleware/JSON escaping, a 16 KiB body, a compiled ten-item HTML
-template, and a ten-row SQLite query plus JSON serialization. SQLite is seeded
-with 1,000 rows in memory. This is a read-only adapter benchmark, not a disk,
-durability, contention, or complete Notes app benchmark. Both processes share
-the host; the client can limit throughput. Median throughput and the observed
-min/max range are reported per configuration. Latency summaries are medians of
-per-run percentiles, not percentiles pooled across all requests.
+---
 
-For a single endpoint measurement:
+## Published Reference Measurements
 
-```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
-./build/capi_hello 8080
-# In a second terminal:
-./build/capi_bench 127.0.0.1 8080 1 10000
-./build/capi_bench 127.0.0.1 8080 64 100000
-# Optional request target and machine-readable output:
-./build/capi_bench 127.0.0.1 8080 64 100000 / --csv
-```
+See the [2026-11-11 HTML performance notebook](benchmarks/2026-11-11/index.html), [raw CSV](benchmarks/2026-11-11/results.csv), and [environment record](benchmarks/2026-11-11/environment.txt).
 
-The bundled C client uses nonblocking sockets and poll, requests a selected path
-(default `/`) over HTTP/1.1, validates 200 responses and their lengths, and sends the next request
-only after the previous response completes. It supports IPv4 and responses
-smaller than 64 KiB. Connections are established before timing starts. Latency
-includes client scheduling, socket traffic, and server time, but not connect
-latency. Quantiles use sorted per-request samples.
-
-## Repeated 0.4 measurements
-
-The November 11, 2026 matrix on an Apple M1 (8 cores, 8 GiB RAM), macOS 27.0.1,
-Apple Clang 21.0.0, completed all 180 measured runs and 18 million requests
-without a failed run. Measured intervals totaled 266.55 seconds, excluding
-warmup, connection setup, sorting, builds, and reporting. At 64 connections:
+### Repeated 0.4 Matrix (Apple M1, macOS 27.0.1, Apple Clang 21.0.0)
+All 180 runs (18 million requests) completed with zero errors across 266.55 seconds of measured intervals. At **64 connections** (median of 3 runs; p99 is median of per-run p99s):
 
 | Workload | kqueue median req/s | poll median req/s | kqueue median p99 | poll median p99 |
 | --- | ---: | ---: | ---: | ---: |
@@ -91,45 +97,22 @@ warmup, connection setup, sorting, builds, and reporting. At 64 connections:
 | Ten-item template | 114,634 | 116,404 | 0.793 ms | 0.813 ms |
 | Ten-row SQLite read + JSON | 75,307 | 78,586 | 1.183 ms | 1.150 ms |
 
-Each value is a median across three runs; p99 columns are medians of per-run
-p99 values. The [HTML notebook](benchmarks/2026-11-11/index.html) shows every
-connection level and throughput range. Backend order was not randomized and
-the client shares the machine, so the differences do not establish that one
-backend is faster in general. Long tails appeared at 256 connections in several
-cases; peak throughput alone does not describe the latency tradeoff.
-
-## Initial local measurement
-
-Measured capi 0.1.0 on November 11, 2026, on an arm64 MacBook Air, Darwin 27.0.0,
-Apple Clang 21.0.0, CMake Release build (`-O3 -DNDEBUG`), kqueue. Server and client
-ran on the same machine over loopback. The handler used `capi_text` to return
-the 17-byte `Hello from capi!\n` body, with Content-Type, Date, Content-Length,
-and Connection headers. One event loop, no TLS, no logging, no pipelining.
+### Initial 0.1.0 Local Measurement (Apple Clang 21.0.0, `-O3 -DNDEBUG`, kqueue, `GET /`)
 
 | Connections | Requests | Elapsed | Requests/s | p50 | p95 | p99 |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1 | 10,000 | 0.269 s | 37,172 | 0.020 ms | 0.033 ms | 0.111 ms |
 | 64 | 100,000 | 0.683 s | 146,463 | 0.378 ms | 0.502 ms | 0.866 ms |
 
-These are short, single local runs, not capacity guarantees or comparisons
-against other frameworks. The load generator and loopback stack share the
-machine's CPU and can limit throughput. For deployment decisions, use a longer
-run from a separate host with representative middleware, payload sizes,
-connection patterns, proxying, and business logic. Repeat runs and report
-variance, errors, memory usage, and tail latency.
+> **Methodology caveat:** Loopback benchmarks share CPU between client and server and do not include TLS, network RTT, or disk durability. Always measure your actual service from a separate load-generating host with realistic payloads, middleware, and concurrency.
 
-## Practical choices
+---
 
-- Keep handlers short. Blocking storage/network work stalls the event loop.
-- Use Release builds when measuring; sanitizer builds serve a different purpose.
-- Choose connection/body/response limits based on peak retained buffer memory.
-- Tune the process's file descriptor limit for the intended connection count.
-- Scale using independent processes and upstream load balancing.
-- Measure the full service before adding complexity to the framework.
+## Practical Tuning Checklist
 
-## Validation and history
-
-For release-by-release validation records and changes (0.1 through 0.5), see
-[CHANGELOG.md](../CHANGELOG.md). Run `./tools/check.sh` to execute the native
-Release, ASan/UBSan, forced-poll, core-only, ThreadSanitizer, installed-consumer,
-and libFuzzer verification matrix locally.
+1. **Always measure Release builds** (`-DCMAKE_BUILD_TYPE=Release`); sanitizer builds carry heavy runtime overhead.
+2. **Keep event-loop handlers short:** Offload blocking SQLite queries, filesystem I/O, or slow CPU loops to [`capi::workers`](workers.md).
+3. **Reuse prepared SQLite statements** with [`capi_sqlite_use`](sqlite.md#2-long-lived-cached-statements-capi_sqlite_use) on hot SQLite endpoints.
+4. **Right-size buffer and arena limits** via `capi_app_limits` and observe real peak arena usage with `report->arena_bytes` in `capi_on_finish`.
+5. **Raise OS file descriptor limits (`ulimit -n`)** above `max_connections + 64`.
+6. **Scale horizontally** by running multiple independent processes behind a reverse proxy (or sharing one frozen `capi_app` across threads).

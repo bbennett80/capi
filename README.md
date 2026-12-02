@@ -150,8 +150,10 @@ cmake --build my-service/build
 
 Installed projects use `find_package(capi 0.5 CONFIG REQUIRED)` and
 `target_link_libraries(app PRIVATE capi::capi)`. Plain compiler builds can use
-`pkg-config --cflags --libs capi` with the install prefix's `lib/pkgconfig`
-directory on `PKG_CONFIG_PATH`.
+`pkg-config --cflags --libs capi` (and `capi-sqlite`, `capi-templates`, or
+`capi-workers` for installed optional libraries) with the install prefix's
+`lib/pkgconfig` directory on `PKG_CONFIG_PATH`. See the
+[getting started & integration guide](docs/getting-started.md).
 
 ## Generate a CRUD API
 
@@ -257,14 +259,15 @@ if (capi_param_i64(ctx, "id", 1, INT64_MAX, &id) != CAPI_INPUT_FOUND) {
 The request arena defaults to a 1 MiB budget, including block overhead. Configure
 it through `capi_limits_default()` and `limits.max_arena_bytes`. GCC/Clang also
 check `capi_printf` formats and warn about unchecked critical results.
-See the [reliability guide and 0.3 migration notes](docs/reliability.md).
+See the [reliability, errors, and upgrade guide](docs/reliability.md).
 
 ## Verify and measure
 
 See the [performance notebook](docs/benchmarks/2026-11-11/index.html) for repeated
 measurements of six workloads, concurrency scaling, latency, and raw data.
 Run `./tools/measure.sh` to collect the matrix on your own machine; see
-[performance and methodology](docs/performance.md) for details.
+[performance and methodology](docs/performance.md) and the
+[testing & fuzzing guide](docs/testing.md) for details.
 
 ```sh
 make check         # full local CI: builds, sanitizers, consumers, fuzzing
@@ -273,8 +276,9 @@ make hooks         # opt into staged-file pre-commit checks for this checkout
 make test          # parser, API, routing, middleware, real sockets
 make sanitize      # AddressSanitizer + UndefinedBehaviorSanitizer
 make poll          # run the same suite against the fallback backend
-make extras        # also test SQLite, templates, and the notes app
-make workers       # add worker/lifetime/overload tests and async examples
+make extras        # also test SQLite, templates, notes, todo_web, and CLI
+make workers       # add worker/lifetime/overload tests and capi_background
+                   # (add CMAKE_ARGS=-DCAPI_WITH_SQLITE=ON for capi_async_sqlite)
 make thread-sanitize # ThreadSanitizer, separate from ASan
 
 # With capi_hello running:
@@ -306,11 +310,22 @@ with 501, `Expect` with 417, and ambiguous framing with 400. Bodies and response
 are buffered, with configurable limits. The API has not yet had an independent
 security audit or a compatibility-stable release.
 
-- [API and ownership guide](docs/api.md)
-- [Reusable routers and route modules](docs/routers.md)
-- [HTTP behavior and operational model](docs/http.md)
-- [Errors, request reports, and safer APIs](docs/reliability.md)
-- [Performance and benchmarking](docs/performance.md)
+## Documentation
+
+Start at the [documentation index](docs/README.md), or jump directly to a guide:
+
+- [Getting started & integration](docs/getting-started.md)
+- [Architecture & internals](docs/architecture.md)
+- [Core API reference & cookbook](docs/api.md)
+- [Reusable routers & route modules](docs/routers.md)
+- [SQLite integration](docs/sqlite.md)
+- [Compiled HTML templates](docs/templates.md)
+- [Background workers & low-level async](docs/workers.md)
+- [CLI & CRUD resource generators](docs/cli.md)
+- [HTTP behavior, security & operations](docs/http.md)
+- [Reliability, errors & observability](docs/reliability.md)
+- [Testing, verification & fuzzing](docs/testing.md)
+- [Performance & benchmarking](docs/performance.md)
 - [Contributing](CONTRIBUTING.md)
 
 MIT licensed.

@@ -1,140 +1,328 @@
-# Compiled HTML templates
+# Compiled HTML Templates
 
-For a complete browser app, the [todo walkthrough](../examples/todo/README.md)
-shows HTML forms, a template model built in C, local CSS, optional CDN styling,
-and CLI-generated SQLite actions working together.
+`capi::templates` is an optional, dependency-free C11 HTML template engine with a Mustache-inspired syntax and typed C data structures. Templates compile once at startup into immutable bytecode operations; rendering performs zero filesystem access and zero template parsing.
 
-`capi::templates` is a small C11 library with no external dependencies. It uses
-a Mustache-inspired syntax and typed C data. Templates compile once at startup
-into immutable operations; rendering does no filesystem access or template
-parsing. Share compiled templates between requests, keeping them alive until
-those requests finish.
+- **Header:** [`include/capi_template.h`](../include/capi_template.h)
+- **CMake option:** `-DCAPI_WITH_TEMPLATES=ON` (enabled by default; disable with `-DCAPI_WITH_TEMPLATES=OFF`)
+- **CMake target:** `capi::templates` (links `capi::capi` publicly)
+- **pkg-config:** `capi-templates`
+- **Complete examples:** [Todo Web App](../examples/todo/README.md) and [Fieldnotes](../examples/notes/README.md)
 
-It is enabled by default as a separate library, and never linked into the core
-implicitly. Disable it with `-DCAPI_WITH_TEMPLATES=OFF`. Installed consumers use:
+---
+
+## Build & Link
+
+In an installed consumer project:
 
 ```cmake
 find_package(capi 0.5 CONFIG REQUIRED COMPONENTS templates)
-target_link_libraries(app PRIVATE capi::templates)
+target_link_libraries(my_app PRIVATE capi::templates)
 ```
 
-The public header is [`capi_template.h`](../include/capi_template.h).
-pkg-config consumers use `capi-templates`.
+---
 
-## Startup and rendering
+## Complete API Reference
 
 ```c
-capi_template_error error;
-capi_template *page = capi_template_load("views/profile.html", &error);
+typedef struct capi_template capi_template;
+typedef struct {
+    size_t offset;     /* byte offset in source */
+    size_t line;       /* 1-based line number */
+    size_t column;     /* 1-based byte column within line */
+    char message[160]; /* human-readable diagnostic */
+} capi_template_error;
+
+CAPI_NODISCARD capi_template *capi_template_compile(const char *source, size_t len,
+                                                    capi_template_error *error);
+CAPI_NODISCARD capi_template *capi_template_load(const char *path,
+                                                 capi_template_error *error);
+void capi_template_free(capi_template *view);
+
+typedef enum {
+    CAPI_VALUE_NULL, CAPI_VALUE_STRING, CAPI_VALUE_BOOL,
+    CAPI_VALUE_INT, CAPI_VALUE_OBJECT, CAPI_VALUE_LIST
+} capi_value_type;
+
+typedef struct capi_value capi_value;
+typedef struct capi_field capi_field;
+struct capi_value {
+    capi_value_type type;
+    union {
+        capi_str string;
+        bool boolean;
+        int64_t integer;
+        struct { const capi_field *fields; size_t len; } object;
+        struct { const capi_value *items; size_t len; } list;
+    } as;
+};
+struct capi_field { const char *name; capi_value value; };
+
+capi_value capi_value_text(const char *text);
+capi_value capi_value_string(capi_str string);
+capi_value capi_value_bool(bool boolean);
+capi_value capi_value_int(int64_t integer);
+capi_value capi_value_object(const capi_field *fields, size_t len);
+capi_value capi_value_list(const capi_value *items, size_t len);
+
+#define CAPI_OBJECT_FROM(fields) capi_value_object((fields), sizeof(fields) / sizeof((fields)[0]))
+#define CAPI_LIST_FROM(items)    capi_value_list((items), sizeof(items) / sizeof((items)[0]))
+
+typedef struct { const char *name; const capi_template *view; } capi_partial;
+
+int capi_render(capi_ctx *ctx, int status, const capi_template *view, const capi_value *data);
+int capi_render_with(capi_ctx *ctx, int status, const capi_template *view, const capi_value *data,
+                     const capi_partial *partials, size_t count);
+```
+
+---
+
+## Compiling, Loading & Freeing Templates
+
+- **`capi_template_load(path, &error)`:** Opens `path` in binary mode, sizes regular files via `fstat` (avoiding unnecessary 1 MiB startup allocations for small files; streams/pipes grow from 4 KiB), stops reading beyond 1 MiB + 1 byte, and compiles the source.
+- **`capi_template_compile(source, len, &error)`:** Copies `source` bytes and compiles them into an immutable `capi_template`. Passing `(NULL, 0)` compiles an empty template. `error` may be `NULL`.
+- **`capi_template_error`:** Zeroed at the start of every call. On syntax failure, reports `offset`, 1-based `line`, and 1-based byte `column`. Pre-parse or file I/O errors report `offset = 0, line = 1, column = 1` with the `strerror_r` / diagnostic message.
+- **Immutability & sharing:** Compiled templates are strictly read-only and may be shared across requests and server threads. Free them with `capi_template_free` (NULL-safe) after all servers stop.
+
+### Example: Loading From Disk and Compiling In-Memory
+
+```c
+capi_template_error err;
+
+/* Load from file: */
+capi_template *page = capi_template_load("views/index.html", &err);
 if (!page) {
-    fprintf(stderr, "template:%zu:%zu: %s\n", error.line, error.column, error.message);
+    fprintf(stderr, "views/index.html:%zu:%zu (offset %zu): %s\n",
+            err.line, err.column, err.offset, err.message);
     return 1;
 }
-/* Register page as handler data. Free it after the server stops. */
-```
 
-Or compile in-memory source with `capi_template_compile(source, len, &error)`.
-Source bytes are copied. Compile errors report `offset` (byte offset) as well as
-1-based `line` and `column`. `CAPI_OBJECT_FROM(fields)` and `CAPI_LIST_FROM(items)`
-construct objects and lists from fixed-size C arrays without manual length counts.
-
-```c
-static void profile(capi_ctx *ctx) {
-    capi_field fields[] = {
-        {"name", capi_value_text("Ada Lovelace")},
-        {"unread", capi_value_int(3)},
-        {"active", capi_value_bool(true)}
-    };
-    capi_value data = capi_value_object(fields, 3);
-    capi_render(ctx, 200, capi_data(ctx), &data);
+/* Compile from string literal: */
+const char badge_src[] = "<span class=\"badge\">{{label}} ({{count}})</span>";
+capi_template *badge = capi_template_compile(badge_src, sizeof(badge_src) - 1, &err);
+if (!badge) {
+    fprintf(stderr, "badge:%zu:%zu: %s\n", err.line, err.column, err.message);
+    capi_template_free(page);
+    return 1;
 }
 ```
 
-```html
-<h1>{{name}}</h1>
-{{#active}}<p>{{unread}} unread messages</p>{{/active}}
-```
+---
 
-`capi_render` replaces the body, sets the status and `text/html; charset=utf-8`,
-and preserves other headers. Constructing data does not allocate or copy it:
-all strings, fields, and lists must remain valid until rendering returns.
-Stack data is fine for immediate rendering; SQLite rows copied into the request
-arena are useful for lists. Use `capi_value_string` for length-based values and
-`capi_value_text` for NUL-terminated strings.
+## Data Constructors & Macros
 
-## Supported syntax
+All `capi_value_*` constructors **borrow** their pointers without allocating or copying. Keep all strings, `capi_field` arrays, and `capi_value` arrays alive until `capi_render` / `capi_render_with` returns.
 
-| Syntax | Behavior |
-| --- | --- |
-| `{{name}}` | HTML-escaped interpolation |
-| `{{person.name}}` | Dotted object lookup |
-| `{{.}}` | Current section/list item |
-| `{{{trusted_html}}}` | Raw interpolation, explicitly bypassing escaping |
-| `{{#items}}…{{/items}}` | Loop over a list, or enter a truthy section |
-| `{{^items}}…{{/items}}` | Render when absent or false/empty |
-| `{{! comment }}` | Omitted |
-| `{{>card}}` | Render a registered compiled partial in the current context |
+- `capi_value_text(cstr)`: wraps a NUL-terminated string (`strlen`). Note: `capi_value_text(NULL)` creates an empty `CAPI_VALUE_STRING` `{NULL, 0}`, not `CAPI_VALUE_NULL`.
+- `capi_value_string(s)`: wraps an explicit-length `capi_str` (ideal for arena-copied SQLite columns or request views).
+- `capi_value_bool(b)` / `capi_value_int(n)`: boolean (`true`/`false`) and 64-bit signed decimal integer.
+- `capi_value_object(fields, len)` / `CAPI_OBJECT_FROM(fields)`: object from a `capi_field` array.
+- `capi_value_list(items, len)` / `CAPI_LIST_FROM(items)`: list from a `capi_value` array.
+- **Null value:** Zero-initialize `(capi_value){0}` (`type == CAPI_VALUE_NULL`).
 
-Names use ASCII letters, digits, underscores, hyphens, and dot-separated paths.
-Missing values interpolate as empty text. First matching object fields win.
-Lookup searches the current context, then parents, for the first path segment;
-subsequent dotted segments stay within the selected value. A present null value
-shadows an outer value with the same name.
-
-Null, false booleans, empty strings, and empty lists are false. Objects and all
-integers, including zero, are true. String/integer/object sections enter that
-value as the current context, with parent lookup available. Lists enter each
-item in order. Integers render as decimal, booleans as `true`/`false`. Objects
-and lists do not interpolate directly. A zero-initialized `capi_value` is null.
+### Example: `CAPI_OBJECT_FROM` and `CAPI_LIST_FROM`
 
 ```c
-capi_field first[] = {{"title", capi_value_text("One")}};
-capi_field second[] = {{"title", capi_value_text("Two")}};
-capi_value items[] = {capi_value_object(first, 1), capi_value_object(second, 1)};
-capi_field root[] = {{"notes", capi_value_list(items, 2)}};
-capi_value data = capi_value_object(root, 1);
+static void render_dashboard(capi_ctx *ctx) {
+    const capi_template *tpl = capi_data(ctx);
+
+    capi_field author_fields[] = {
+        {"name", capi_value_text("Ada Lovelace")},
+        {"role", capi_value_text("Lead Engineer")},
+    };
+    capi_value tags[] = {
+        capi_value_text("c11"),
+        capi_value_text("http"),
+        capi_value_text("templates"),
+    };
+    capi_field root_fields[] = {
+        {"title", capi_value_text("Status <OK> & Ready")},
+        {"author", CAPI_OBJECT_FROM(author_fields)},
+        {"tags", CAPI_LIST_FROM(tags)},
+        {"count", capi_value_int(0)},
+        {"maintenance", capi_value_bool(false)},
+        {"notice", (capi_value){0}}, /* CAPI_VALUE_NULL */
+    };
+    capi_value model = CAPI_OBJECT_FROM(root_fields);
+
+    capi_render(ctx, 200, tpl, &model);
+}
 ```
+
+---
+
+## Template Syntax Reference & Examples
+
+| Syntax | Meaning | Example Input | Rendered Output |
+| --- | --- | --- | --- |
+| `{{name}}` | HTML-escaped value | `name = "<b>A & B</b>"` | `&lt;b&gt;A &amp; B&lt;/b&gt;` |
+| `{{{raw}}}` | Trusted raw output (no escaping) | `raw = "<em>OK</em>"` | `<em>OK</em>` |
+| `{{a.b}}` | Dotted object lookup | `author.name = "Ada"` | `Ada` |
+| `{{.}}` | Current section/list item | inside `{{#tags}}` | `c11`, `http`, `templates` |
+| `{{#sec}}...{{/sec}}` | Truthy section or list loop | `tags = ["a", "b"]` | repeats body for `"a"`, `"b"` |
+| `{{^sec}}...{{/sec}}` | Inverted section (when falsy/missing) | `tags = []` | renders fallback HTML |
+| `{{! comment }}` | Comment (omitted at compile time) | `{{! TODO }}` | *(empty)* |
+| `{{>name}}` | Render registered compiled partial | `partials = {{"card", card}}` | renders `card` in current scope |
+
+### Complete Syntax Rules
+
+1. **Tag names:** ASCII `[A-Za-z0-9_.-]+` with no leading `.`, trailing `.`, or `..` — or the exact single dot `.`.
+2. **Whitespace:**
+   - Inside tags (`{{ name }}`, `{{# items }}`, `{{> card }}`), ASCII spaces, tabs, CR, and LF around the tag name and after `#`/`^`/`/`/`>` are trimmed.
+   - Outside tags, **all whitespace is preserved literally** (including standalone tag lines and indentation around partials).
+3. **Lookup & shadowing:**
+   - First path segment searches the current frame, then walks parent frames (first matching field in an object wins).
+   - Subsequent dotted segments (`a.b.c`) resolve strictly inside the resolved object with no parent fallback.
+   - A present `CAPI_VALUE_NULL` field **shadows** an outer field with the same name.
+   - Missing values interpolate as empty text.
+4. **Truthiness:**
+   - **Falsy:** missing, `CAPI_VALUE_NULL`, `CAPI_VALUE_BOOL(false)`, empty string (`len == 0`), empty list (`len == 0`).
+   - **Truthy:** `CAPI_VALUE_BOOL(true)`, non-empty string, non-empty list, **all integers (including `0`)**, and **all objects (including empty objects)**.
+5. **Section context:**
+   - A list enters each item in order as the new current frame (parent lookup still reaches outer fields).
+   - An object, string, integer, or `bool(true)` enters that value as the current frame (so `{{.}}` inside `{{#flag}}...{{/flag}}` renders `"true"`).
+6. **Direct interpolation:** Strings emit bytes (escaped or raw), ints emit signed decimal, booleans emit `true`/`false`, and `NULL`/objects/lists emit nothing.
+7. **Not full Mustache:** No `{{&name}}`, no `{{=...=}}` delimiter changes, no lambdas, no expressions/helpers, no automatic layouts, and no runtime file includes.
+
+### Example: Partials, Dotted Lookup, Loops, Inverted Sections & Comments
+
+Template `views/board.html`:
 
 ```html
-{{#notes}}<article>{{title}}</article>{{/notes}}
-{{^notes}}<p>No notes yet.</p>{{/notes}}
+<!doctype html>
+<html>
+<head><title>{{title}}</title></head>
+<body>
+  {{! Rendered using compiled partials and escaped interpolation }}
+  <h1>{{title}}</h1>
+  <p>Owner: {{author.name}} ({{author.role}})</p>
+
+  <ul>
+  {{#tags}}<li>{{.}}</li>{{/tags}}
+  </ul>
+
+  {{#tasks}}
+    {{>task_card}}
+  {{/tasks}}
+  {{^tasks}}
+    <p>No tasks remaining.</p>
+  {{/tasks}}
+</body>
+</html>
 ```
 
-## Partials and composition
+Partial `views/task_card.html`:
+
+```html
+<article class="card {{#done}}done{{/done}}">
+  <h2>{{name}}</h2>
+  <p>Assigned under: {{author.name}}</p>
+</article>
+```
+
+Rendering with `capi_render_with`:
 
 ```c
-capi_partial partials[] = {{"card", card_template}, {"footer", footer_template}};
-capi_render_with(ctx, 200, page_template, &data, partials, 2);
+typedef struct {
+    const capi_template *board;
+    const capi_template *task_card;
+} view_set;
+
+static void show_board(capi_ctx *ctx) {
+    const view_set *views = capi_data(ctx);
+
+    capi_field t1[] = {
+        {"name", capi_value_text("Ship 0.5 docs")},
+        {"done", capi_value_bool(true)},
+    };
+    capi_field t2[] = {
+        {"name", capi_value_text("Review <edge> cases")},
+        {"done", capi_value_bool(false)},
+    };
+    capi_value tasks[] = { CAPI_OBJECT_FROM(t1), CAPI_OBJECT_FROM(t2) };
+    capi_field author[] = {
+        {"name", capi_value_text("Ada")},
+        {"role", capi_value_text("Maintainer")},
+    };
+    capi_field root[] = {
+        {"title", capi_value_text("Release Board")},
+        {"author", CAPI_OBJECT_FROM(author)},
+        {"tasks", CAPI_LIST_FROM(tasks)},
+    };
+    capi_value model = CAPI_OBJECT_FROM(root);
+    capi_partial partials[] = {
+        {"task_card", views->task_card},
+    };
+
+    capi_render_with(ctx, 200, views->board, &model, partials, 1);
+}
 ```
 
-Partials come from an explicit registry. There is no path expansion or implicit
-file lookup at request time. Missing referenced partials and recursion beyond
-the depth limit fail rendering; accidental partial cycles produce a clean 500.
-The registry and templates are borrowed for the call. Partials can reuse page
-data through normal current/parent lookup.
+---
 
-This is a documented subset, not a full Mustache implementation. Whitespace
-is preserved literally, including standalone tag lines; partial indentation
-is not adjusted. There are no delimiter changes, lambdas, expressions, helpers,
-HTML-context inference, automatic layouts, or runtime includes.
+## Dynamic Lists From SQLite Rows in the Request Arena
 
-## Escaping and limits
+When rendering a dynamic number of rows from SQLite, allocate the `capi_value` list and per-row `capi_field` arrays in the request arena (`capi_alloc`) and copy text columns with `capi_sqlite_copy_text`:
 
-Escaped interpolation replaces `&`, `<`, `>`, `"`, and `'`. It is intended for
-HTML text and quoted attributes. It does not validate URLs, sanitize HTML,
-or escape JavaScript/CSS. Keep user values out of script/style blocks and
-unquoted attributes; validate URL schemes separately. Only use triple braces
-for HTML the application has explicitly decided to trust. Strings should be
-valid UTF-8 when the response declares UTF-8.
+```c
+static void list_notes_html(capi_ctx *ctx) {
+    app_state *st = capi_data(ctx);
+    sqlite3_stmt *stmt = NULL;
+    if (capi_sqlite_prepare(ctx, st->db,
+            "SELECT id, title FROM notes ORDER BY id DESC LIMIT 100", &stmt) != SQLITE_OK) {
+        capi_fail_with(ctx, CAPI_ERROR_DATABASE, "list_notes");
+        return;
+    }
 
-Compilation accepts at most 1 MiB of source, 65536 operations, and 64 nested
-sections. Rendering allows 64 levels of nested sections/partials and a budget
-of one million operation/loop steps. Loops with empty bodies consume budget too.
-These bounds prevent runaway rendering and accidental recursion. Application
-data pointers and lengths must describe valid C objects; capi cannot validate
-arbitrary pointers.
+    capi_value *items = capi_alloc(ctx, 100 * sizeof(*items));
+    capi_field (*rows)[2] = capi_alloc(ctx, 100 * sizeof(*rows));
+    if (!items || !rows) return; /* arena limit already recorded */
 
-The normal response size limit applies to rendered output. Missing partials,
-exceeded limits, invalid string data, and writer failures return -1 and mark
-the response failed, replacing partial output with a clean 500. Compile errors
-are startup errors, with a diagnostic message and source offset.
+    size_t count = 0;
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW && count < 100) {
+        capi_str title;
+        if (capi_sqlite_copy_text(ctx, stmt, 1, &title) != SQLITE_OK) return;
+        rows[count][0] = (capi_field){"id", capi_value_int(sqlite3_column_int64(stmt, 0))};
+        rows[count][1] = (capi_field){"title", capi_value_string(title)};
+        items[count] = capi_value_object(rows[count], 2);
+        count++;
+    }
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
+        capi_fail_with(ctx, CAPI_ERROR_DATABASE, "step_notes");
+        return;
+    }
+
+    capi_field root[] = {
+        {"notes", capi_value_list(items, count)},
+    };
+    capi_value model = CAPI_OBJECT_FROM(root);
+    capi_render(ctx, 200, st->notes_view, &model);
+}
+```
+
+---
+
+## Escaping, Limits & Error Handling
+
+### Escaping Boundaries
+`{{name}}` escapes exactly five HTML characters: `&` → `&amp;`, `<` → `&lt;`, `>` → `&gt;`, `"` → `&quot;`, `'` → `&#39;`.
+- Safe for **HTML element text** and **quoted HTML attributes** (`value="{{name}}"`).
+- **Not** safe for `<script>`, `<style>`, unquoted attributes, or unvalidated `href`/`src` URLs (always validate URL schemes like `https://` or `/` separately).
+- Only use `{{{raw}}}` for HTML you explicitly trust.
+
+### Hard Limits
+
+| Limit | Value | When Enforced |
+| --- | --- | --- |
+| Source size | `1 MiB` (`1,048,576` B) | `capi_template_compile` / `capi_template_load` |
+| Compiled operations | `65,536` ops | `capi_template_compile` |
+| Nesting depth (sections + partials) | `64` levels | Compile-time (sections) and render-time (sections + partials) |
+| Render step budget | `1,000,000` steps | Render-time (1 step per executed op + 1 per list item, even for empty bodies) |
+| Response output size | `limits.max_response_bytes` | Render-time via `capi_write` / `capi_printf` |
+
+### Render Behavior & Error Codes
+- `capi_render` / `capi_render_with` call `capi_html(ctx, status, "")`, setting status and `Content-Type: text/html; charset=utf-8`, clearing any existing body, and preserving other headers.
+- Invalid arguments (`!view`, `!data`, or `count > 0 && !partials`) record `CAPI_ERROR_ARGUMENT` (`"capi_render"`).
+- Missing referenced partial, `partial.view == NULL`, depth > 64, render budget exhausted, invalid `capi_value_type`, `list{NULL, >0}`, or escaped `string{NULL, >0}` record `CAPI_ERROR_TEMPLATE` (`"capi_render"`).
+- Writer failures (e.g. `CAPI_ERROR_RESPONSE_LIMIT`, `CAPI_ERROR_OUT_OF_MEMORY`, or `CAPI_ERROR_ARGUMENT` on raw `string{NULL, >0}`) keep their first-error-wins code.
+- Any render failure returns `-1` and substitutes a clean `500 Internal Server Error` on finalization.

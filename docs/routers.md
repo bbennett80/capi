@@ -1,157 +1,240 @@
-# Reusable routers
+# Reusable Routers
 
-Routers let a module collect endpoints and shared middleware, then include the
-group in an app under a prefix. They use the dependency-free core's existing
-segment trie, handlers, and request APIs.
+Routers let you organize routes and scoped middleware into self-contained C modules, nest route groups under prefixes (including parameterized prefixes), and mount the same group under multiple URLs or applications.
 
-The organization is inspired by [FastAPI's APIRouter guide](https://fastapi.tiangolo.com/tutorial/bigger-applications/)
-and [router API](https://fastapi.tiangolo.com/reference/apirouter/). In capi,
-inclusion copies a **snapshot** at setup time. Free the builder once the app has
-included it. Configure the app completely before dispatching or starting servers.
+Routers belong to the dependency-free core (`<capi.h>`) and use the exact same segment trie, handlers, and request APIs as direct `capi_route` registrations. Inclusion copies a **snapshot** atomically at setup time, so builder handles can be freed immediately afterward and requests pay zero router-specific allocation overhead.
 
-## Define a group
+---
+
+## API Reference
+
+```c
+CAPI_NODISCARD capi_router *capi_router_new(void);
+void capi_router_free(capi_router *router);
+const char *capi_router_error(const capi_router *router);
+
+CAPI_NODISCARD int capi_router_route(capi_router *router, capi_method method,
+                                     const char *path, capi_handler handler, void *data);
+CAPI_NODISCARD int capi_router_use(capi_router *router, capi_handler middleware, void *data);
+CAPI_NODISCARD int capi_router_include(capi_router *parent, const char *prefix,
+                                       const capi_router *child);
+CAPI_NODISCARD int capi_include_router(capi_app *app, const char *prefix,
+                                       const capi_router *router);
+```
+
+All setup calls return `0` on success and `-1` on failure. Inspect `capi_router_error(router)` after builder failures (`"null router"` if `router == NULL`) or `capi_app_error(app)` after `capi_include_router` failures. All functions returning `int` or `capi_router *` are marked `CAPI_NODISCARD`.
+
+---
+
+## Defining and Mounting a Route Group
 
 ```c
 #include <capi.h>
+#include <inttypes.h>
+#include <stdio.h>
 
-static void list_users(capi_ctx *ctx) { capi_json(ctx, 200, "[]"); }
-static void show_user(capi_ctx *ctx) {
-    capi_str id = capi_param(ctx, "id");
-    capi_json(ctx, 200, "{\"id\":");
-    capi_json_string(ctx, id);
-    capi_write(ctx, "}", 1);
+static void list_users(capi_ctx *ctx) {
+    capi_json(ctx, 200, "[{\"id\":1},{\"id\":2}]");
 }
 
-/* During application setup: */
-capi_router *users = capi_router_new();
-if (!users) { /* allocation failure */ }
-else {
-    int failed = capi_router_route(users, CAPI_GET, "", list_users, NULL) ||
-                 capi_router_route(users, CAPI_GET, "/:id", show_user, NULL);
-    if (failed) {
-        /* Inspect capi_router_error(users), then abort setup. */
-    } else if (capi_include_router(app, "/users", users)) {
-        /* Inspect capi_app_error(app), then abort setup. */
+static void show_user(capi_ctx *ctx) {
+    int64_t id = 0;
+    if (capi_param_i64(ctx, "id", 1, INT64_MAX, &id) != CAPI_INPUT_FOUND) {
+        capi_json(ctx, 400, "{\"error\":\"invalid user id\"}");
+        return;
     }
-    capi_router_free(users);
+    capi_json(ctx, 200, "");
+    capi_printf(ctx, "{\"id\":%" PRId64 "}", id);
+}
+
+static int mount_users(capi_app *app) {
+    capi_router *users = capi_router_new();
+    if (!users) return -1;
+
+    if (capi_router_route(users, CAPI_GET, "", list_users, NULL) ||
+        capi_router_route(users, CAPI_GET, "/:id", show_user, NULL)) {
+        fprintf(stderr, "users router: %s\n", capi_router_error(users));
+        capi_router_free(users);
+        return -1;
+    }
+
+    int rc = capi_include_router(app, "/users", users);
+    if (rc != 0) {
+        fprintf(stderr, "include users: %s\n", capi_app_error(app));
+    }
+    capi_router_free(users); /* snapshot copied; safe to free now */
+    return rc;
 }
 ```
 
-This adds `GET /users` and `GET /users/:id`. Setup functions return 0 on success
-and -1 on failure. Handle results marked `CAPI_NODISCARD` before serving.
+This registers `GET /users` and `GET /users/:id`.
 
-## Prefixes and paths
+---
 
-| Local path | Include prefix | Effective path |
+## Prefixes, Paths & Parameterized Mounts
+
+| Local Route Path | Mount Prefix | Effective Path |
 | --- | --- | --- |
 | `""` | `/users` | `/users` |
 | `/` | `/users` | `/users/` |
 | `/:id` | `/users` | `/users/:id` |
 | `/files/*rest` | `/api` | `/api/files/*rest` |
-| `/:id` | `/org/:org/users` | `/org/:org/users/:id` |
+| `/:id` | `/orgs/:org/users` | `/orgs/:org/users/:id` |
 | `""` | `""` or `/` | `/` |
+| `/` | `""` or `/` | `/` |
 
-An empty router path means the collection's base URL. `/` explicitly adds a
-trailing slash below a prefix. capi keeps these URLs distinct. A router defining
-both `""` and `/` cannot be included at the app root, where both would resolve
-to `/`; that include fails without adding either route.
+### Path Joining Rules
+- **`""` vs `"/"`**: An empty local path (`""`) matches the mount prefix itself; `"/"` explicitly appends a trailing slash beneath a non-root prefix. Because capi treats `/users` and `/users/` as distinct routes, a router may define both — **unless** it is included at root (`""` or `"/"`), where both would collide on `/` and cause `capi_include_router` to fail atomically without adding either route.
+- **Valid prefixes**: Must be `""`, `"/"`, or an absolute path starting with `'/'` without a trailing slash (e.g., `"/api/v1"` or `"/orgs/:org"`). Catch-all wildcards (`*rest`) are not permitted in prefixes; only local routes may end with `*catch_all`.
+- **Combined parameters & limits**: Parameter names must be unique across the entire joined path (mounting `/:id` under `/orgs/:id` fails). Standard limits (**4096 bytes**, **128 segments**, **16 captures**) apply to the joined path.
+- **Full path preserved**: `capi_path(ctx)` always returns the full request path (e.g., `/orgs/acme/users/42`), and `capi_param(ctx, ...)` sees captures from both the mount prefix and the local route (`org` and `id`). Requests perform one trie lookup with no path stripping.
 
-Prefixes must be empty, `/`, or absolute paths without trailing slashes.
-They can contain `:parameters`, but not catch-all segments. Local routes support
-terminal `*catch_all` segments. Names must be unique across the joined path;
-the normal 16-parameter, 128-segment, and 4096-byte limits apply after joining.
-
-`capi_path` remains the full request path. Parameter helpers see captures from
-both prefix and local route. Requests use one trie lookup, with no path stripping
-or nested HTTP dispatch.
-
-## Shared middleware
+### Example: Parameterized Prefix Captures
 
 ```c
-static void authorize(capi_ctx *ctx) {
-    const char *token = capi_data(ctx);
-    if (!capi_str_eq(capi_header(ctx, "Authorization"), token)) {
-        capi_json(ctx, 401, "{\"error\":\"Unauthorized\"}");
+static void show_org_member(capi_ctx *ctx) {
+    capi_str org = capi_param(ctx, "org");
+    capi_str member = capi_param(ctx, "member");
+    capi_json(ctx, 200, "{\"org\":");
+    capi_json_string(ctx, org);
+    capi_write(ctx, ",\"member\":", 10);
+    capi_json_string(ctx, member);
+    capi_write(ctx, "}", 1);
+}
+
+/* Router defines "/:member"; mounted under "/orgs/:org/members": */
+/* Request: GET /orgs/acme/members/ada -> {"org":"acme","member":"ada"} */
+```
+
+---
+
+## Scoped Middleware & Execution Order
+
+`capi_router_use(router, middleware, data)` attaches middleware to **every endpoint in that router**, regardless of whether `capi_router_route` was called before or after `capi_router_use`.
+
+```mermaid
+flowchart LR
+    A["App middleware (capi_use)"] --> B["Outer router middleware"]
+    B --> C["Inner router middleware"]
+    C --> D["Endpoint handler"]
+    D --> E["Unwind (reverse order)"]
+    E --> F["Async completion (if any)"]
+    F --> G["capi_defer cleanup (LIFO)"]
+    G --> H["capi_on_finish report"]
+```
+
+### Important Scoping Rules
+1. **Only matched endpoints run router middleware.** An unrelated route that happens to share a URL prefix (registered directly with `capi_route` or via a different router) does **not** inherit the router's middleware.
+2. **404, 405, and automatic OPTIONS bypass router middleware.** Because no endpoint was selected, only app-level `capi_use` middleware runs for those responses.
+3. **HEAD fallback inherits GET's router middleware.** Explicitly registered `OPTIONS` or `CAPI_ANY` handlers on the router run the router's middleware.
+4. **Scoped `capi_data(ctx)`:** Every app middleware, router middleware, and endpoint receives its own registration `void *data`, restored automatically as `capi_next(ctx)` unwinds.
+5. **Async unwind:** Synchronous code after `capi_next(ctx)` still runs before async worker completion. Use `capi_on_finish` for final logging and metrics.
+
+### Example: Scoped Authorization Middleware
+
+```c
+static void require_bearer(capi_ctx *ctx) {
+    const char *expected = capi_data(ctx);
+    if (!capi_str_eq(capi_header(ctx, "Authorization"), expected)) {
+        capi_set_header(ctx, "WWW-Authenticate", "Bearer");
+        capi_json(ctx, 401, "{\"error\":\"unauthorized\"}");
         return;
     }
     capi_next(ctx);
 }
 
-/* Before including users in the app: */
-if (capi_router_use(users, authorize, token)) { /* handle setup failure */ }
+/* Attach to router before including into app or parent router: */
+if (capi_router_use(users, require_bearer, "Bearer local-demo")) {
+    fprintf(stderr, "middleware error: %s\n", capi_router_error(users));
+}
 ```
 
-`capi_router_use(router, handler, data)` applies to all endpoints in the group,
-including ones already declared in that builder. Call `capi_next` once to
-continue or return to short-circuit. Each callback sees its own registration
-data; `capi_data` is restored when `capi_next` returns. Request state and arena
-allocations work throughout the pipeline.
+---
 
-Execution order is app middleware, outer router middleware, inner router
-middleware, then the endpoint. Middleware within one group follows registration
-order; synchronous code after `capi_next` unwinds in reverse. That unwind still
-precedes async completion. Use `capi_on_finish` for final logging.
+## Nesting, Snapshots & Multi-Prefix Reuse
 
-Router middleware belongs to matched endpoints. An unrelated route sharing
-the same URL prefix doesn't inherit it. Neither do 404s, 405s, or automatic
-OPTIONS responses, where no endpoint was selected. HEAD fallback uses the GET
-endpoint's chain; explicitly registered OPTIONS/ANY handlers use their own.
-Use app-level `capi_use` for policies that must also cover unmatched requests
-or every request under a URL prefix.
-
-## Nest and reuse
+A `capi_router` can include child routers via `capi_router_include(parent, prefix, child)`, and the same router can be included under multiple prefixes or across multiple `capi_app` instances.
 
 ```c
-/* Check each result before the next dependent setup step. */
-int failed = capi_router_include(api, "/users", users);
-if (!failed) failed = capi_include_router(app, "/api/v1", api);
-if (!failed) failed = capi_include_router(app, "/api/latest", api);
-if (failed) { /* abort setup; inspect the failing destination's error */ }
+/* Build child module (e.g., users.c) */
+capi_router *users = users_router_new(auth_token);
+
+/* Group into an API router with shared API-level middleware */
+capi_router *api = capi_router_new();
+int failed = !users || !api ||
+             capi_router_use(api, api_version_header, NULL) ||
+             capi_router_include(api, "/users", users) ||
+             capi_include_router(app, "/api/v1", api) ||
+             capi_include_router(app, "/api/latest", api);
+
+capi_router_free(users);
+capi_router_free(api);
+if (failed) { /* inspect error and abort setup */ }
 ```
 
-Both `/api/v1/users` and `/api/latest/users` expose the module. Each include
-owns copies of joined paths, parameter names, and middleware bindings. A builder
-can also be included in several apps.
+### Snapshot & Ownership Rules
+- **Snapshots are taken at include time.** Modifying `child` after `capi_router_include(parent, ..., child)` does **not** affect `parent`. Modifying `router` after `capi_include_router(app, ..., router)` does **not** affect `app`.
+- **No self-inclusion.** `capi_router_include(r, "/x", r)` fails cleanly.
+- **Borrowed `void *data`:** Inclusion deep-copies joined paths, parameter names, and middleware arrays, but **borrows** every `void *data` pointer. Any config struct, database handle, or worker pool passed as `data` must outlive all requests and async cleanups.
+- **Re-including at the same prefix** reports a duplicate-route conflict rather than replacing existing routes.
+- **Empty routers:** Including a router with zero routes succeeds immediately as a no-op (after validating the prefix).
 
-Nested inclusion snapshots the child when it enters the parent. Later child
-changes don't affect that parent. Including the parent in an app takes another
-snapshot. Finish constructing nested groups before including them; additions
-don't appear retroactively. Re-including all the same routes at an existing
-prefix reports duplicates rather than replacing the previous snapshot.
+---
 
-Handler and middleware `void *data` pointers are **borrowed**, not deep-copied.
-Their resources must live through requests and async cleanup. App limits,
-error/finish hooks, and not-found handling remain app settings.
+## Atomic Inclusion, Rollback & Limits
 
-## Atomic setup and costs
+Both `capi_router_include` and `capi_include_router` are **all-or-nothing**:
+- Duplicate shape/method conflicts (e.g., `/:id` vs `/:name` for the same method), malformed joined paths, duplicate parameter names across prefix + route, exceeded limits, or allocation failures leave the destination completely unchanged.
+- `capi_include_router` deep-clones the existing app trie into a staging tree, inserts all routes with flattened middleware chains, and swaps the root pointer only when every route succeeds.
+- `capi_include_router` fails with `-1` if `app` is currently frozen by an active `capi_server`.
 
-`capi_include_router` and `capi_router_include` add the whole group or nothing.
-Duplicate shapes/methods, malformed joined paths, parameter conflicts, and
-allocation failures leave the destination's registered routes and middleware
-unchanged. Parameter names don't distinguish shapes: `/:id` and `/:name` for
-the same method conflict.
+### Limits
 
-App inclusion clones the existing trie, adds the group to that staging tree,
-and swaps trees only on success. Setup costs therefore scale with the existing
-tree and new group. The request path keeps one lookup and flattened middleware
-chains, with no router-specific request allocation.
+| Limit | Maximum | Scope |
+| --- | --- | --- |
+| Routes per `capi_router` | `4096` | Total routes in a single router builder (including nested children) |
+| Middleware per router endpoint chain | `128` | Combined outer + inner router middleware per endpoint (separate from the app's 128 middleware limit) |
+| Joined path length | `4096` bytes | After combining all prefixes + local route |
+| Joined segments | `128` | After combining all prefixes + local route |
+| Joined captures | `16` (`CAPI_MAX_PARAMS`) | Unique across all prefixes + local route |
 
-A router supports 4096 routes and 128 middleware bindings per effective router
-chain, in addition to the app's middleware limit. Failed includes consume
-neither limit. Configure builders/apps on one setup thread, then freeze app
-registration while dispatch or servers use it.
+---
 
-## A complete module example
+## Composing With CLI-Generated SQLite Resources
 
-See [`examples/routers`](../examples/routers/README.md): `users.c` builds the
-group, `users.h` exports its constructor, and `main.c` includes it twice.
-It needs only the core:
+In capi 0.5.0, every controller generated by `capi generate resource <name> ...` exports both a direct registration helper and a reusable router constructor in `resources/<name>.h`:
+
+```c
+CAPI_NODISCARD capi_router *resource_posts_router(sqlite3 *db);
+CAPI_NODISCARD int resource_posts_register(capi_app *app, sqlite3 *db);
+```
+
+This lets you mount generated CRUD endpoints under a versioned prefix with custom router middleware:
+
+```c
+#include "resources/posts.h"
+
+static int mount_v1_posts(capi_app *app, sqlite3 *db, void *auth_cfg) {
+    /* Ensure table exists (or bootstrap schema explicitly), then mount router: */
+    capi_router *posts = resource_posts_router(db);
+    if (!posts) return -1;
+
+    int rc = capi_router_use(posts, require_bearer, auth_cfg) ||
+             capi_include_router(app, "/api/v1/posts", posts);
+    capi_router_free(posts);
+    return rc;
+}
+```
+
+> Note: `resource_<name>_router(db)` builds only the HTTP routes and does not run the `CREATE TABLE IF NOT EXISTS` / `PRAGMA table_info` schema bootstrap that `resource_<name>_register(app, db)` executes. Run your schema initialization before mounting the router directly.
+
+## Complete Multi-File Example
+
+See [`examples/routers/`](../examples/routers/README.md) (`users.h`, `users.c`, `main.c`) for a working multi-file module mounted under both `/api/v1` and `/api/latest` alongside an unauthenticated `/health` endpoint:
 
 ```sh
 make
 ./build/capi_routers
+curl http://127.0.0.1:8080/health
+curl -H 'Authorization: Bearer local-demo' http://127.0.0.1:8080/api/v1/users/42
 ```
-
-Existing `capi_route`, generated resource registration functions, and optional
-SQLite/template/worker libraries compose with included endpoints. No extra
-package or component is needed.
